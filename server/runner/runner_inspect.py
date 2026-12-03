@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import sqlite3
 import stat
 import subprocess
@@ -14,8 +15,13 @@ UNIT = Path('/etc/systemd/system/tunhub-runner.service')
 # Files of this release; RUNNER_VERSION and the verified predecessor
 # manifests (_ALL_PREDECESSORS) are prepended by tool/generate_runner.py from
 # the service unit and schemas/runner-predecessor*.json.
-PROGRAMS = ('runner.py', 'contract.py', 'panel.py', 'panel_api.py', 'panel_release.py', 'vless.py', 'vless_contract.py', 'components.py', 'component_releases.py', 'panel_discovery.py', 'apt.py', 'observed_inbounds.py', 'panel_update.py', 'panel_update_release.py', 'awg.py', 'awg_contract.py', 'awg_network.py', 'awg_external.py', 'tt.py', 'tt_common.py', 'tt_external.py', 'tt_certificates.py', 'tt_contract.py', 'tt_tomli_parser.py', 'tt_tomli_re.py', 'tt_tomli_types.py', 'tt_tomli_LICENSE', 'client_revocations.py', 'protocol_remove.py', 'ssh_harden.py', 'inbound_remove.py', 'managed_existing.py', 'managed_vless.py', 'managed_awg.py', 'managed_tt.py', 'connectivity_probe.py', 'xray_transaction.py', 'xray_upgrade_release.py', 'server_reboot.py', 'panel_clients.py', 'client_egress.py', 'egress_config.py', 'egress_network.py', 'egress_probe.py', 'egress_access.py', 'component_upgrade.py', 'upgrade_probe.py', 'sysutil.py', 'relay_inbound.py', 'upgrade_checks.py', 'traffic.py', 'runner_incidents.py', 'ssh_guard.py', 'tls_search.py')
+PROGRAMS = ('runner.py', 'contract.py', 'panel.py', 'panel_api.py', 'panel_release.py', 'vless.py', 'vless_contract.py', 'components.py', 'component_releases.py', 'panel_discovery.py', 'apt.py', 'observed_inbounds.py', 'panel_update.py', 'panel_update_release.py', 'awg.py', 'awg_contract.py', 'awg_network.py', 'awg_external.py', 'tt.py', 'tt_common.py', 'tt_external.py', 'tt_certificates.py', 'tt_contract.py', 'tt_tomli_parser.py', 'tt_tomli_re.py', 'tt_tomli_types.py', 'tt_tomli_LICENSE', 'client_revocations.py', 'protocol_remove.py', 'ssh_harden.py', 'inbound_remove.py', 'managed_existing.py', 'managed_vless.py', 'managed_awg.py', 'managed_tt.py', 'connectivity_probe.py', 'xray_transaction.py', 'xray_upgrade_release.py', 'server_reboot.py', 'panel_clients.py', 'client_egress.py', 'egress_config.py', 'egress_network.py', 'egress_probe.py', 'egress_access.py', 'component_upgrade.py', 'upgrade_probe.py', 'sysutil.py', 'relay_inbound.py', 'upgrade_checks.py', 'traffic.py', 'runner_incidents.py', 'ssh_guard.py', 'tls_search.py', 'runner_inspect.py', 'front.py')
 SERVICE = 'tunhub-runner.service'
+# Web ports a shared TLS front would take; who holds them makes a conflict
+# understandable (another HAProxy or nginx) instead of a bare "port busy".
+WEB_PORTS = (80, 443)
+FRONT_UNIT = 'tunhub-front.service'
+_OWNER = re.compile(r'\("([^"]{0,64})",pid=([0-9]{1,10}),')
 
 
 def is_unit(name):
@@ -115,7 +121,58 @@ def inspect_runner():
         systemd = int(version_text.splitlines()[0].split()[1]) >= 235
     supported = distro.get('ID','').strip('"') == 'ubuntu' and platform.machine() == 'x86_64' and sys.version_info >= (3,8) and systemd
     active = systemd and subprocess.run(['/usr/bin/systemctl','is-active','--quiet',SERVICE],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10).returncode == 0
-    return dict(supported=supported,state=state,release=release,fingerprint=hashlib.sha256(json.dumps(hashes,sort_keys=True).encode()).hexdigest(),active=active,upgradable=upgradable)
+    # Informational only: it never changes the fingerprint or the state.
+    listeners = web_listeners() if supported else []
+    return dict(supported=supported,state=state,release=release,fingerprint=hashlib.sha256(json.dumps(hashes,sort_keys=True).encode()).hexdigest(),active=active,upgradable=upgradable,
+                webListeners=[e for e in listeners if e['program'] != 'front'])
+
+
+def _listener_address(local):
+    """The bound address of an ``ss`` local column, '::' for a dual-stack
+    wildcard ('*'), None when it is not an address and port."""
+    host, _, port = local.rpartition(':')
+    if not port.isdigit():
+        return None, None
+    host = host[1:-1] if host.startswith('[') and host.endswith(']') else host
+    host = host.split('%', 1)[0]  # 127.0.0.53%lo: the interface is not the address.
+    return ('::' if host == '*' else host), int(port)
+
+
+def _held_by_front(pid):
+    try:
+        return ('/' + FRONT_UNIT) in Path('/proc/%d/cgroup' % pid).read_text()
+    except (OSError, ValueError):
+        return False
+
+
+def web_listeners(ports=WEB_PORTS):
+    """TCP listeners on ``ports``: address, port and holder: 'front' (the
+    runner's tunhub-front.service), 'haproxy', 'nginx' or 'other'. Read-only;
+    an empty list when ``ss`` cannot be read. Without root the holder of a
+    foreign socket is unknown and reads as 'other'."""
+    try:
+        output = subprocess.run(['/usr/bin/ss', '-H', '-ltnp'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL, timeout=10, check=False).stdout.decode('utf-8', 'replace')
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = {}
+    for line in output.splitlines()[:4096]:
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        address, port = _listener_address(fields[3])
+        if address is None or port not in ports:
+            continue
+        owners = [(name, int(pid)) for name, pid in _OWNER.findall(line)]
+        names = {name for name, _ in owners}
+        if owners and all(_held_by_front(pid) for _, pid in owners):
+            holder = 'front'
+        else:
+            holder = 'haproxy' if 'haproxy' in names else 'nginx' if 'nginx' in names else 'other'
+        # Two sockets on one address (SO_REUSEPORT): a foreign holder wins.
+        if found.get((address, port)) in (None, 'front'):
+            found[(address, port)] = holder
+    return [dict(address=a, port=p, program=found[(a, p)]) for a, p in sorted(found)]
 
 
 def predecessor_for_unit(predecessors, unit_hash):

@@ -93,7 +93,9 @@
           "ssh_guard_retry",
           "ssh_guard_unban",
           "ssh_guard_enable",
-          "ssh_guard_disable"
+          "ssh_guard_disable",
+          "front_state",
+          "front_plan"
         ]
       },
       "id": {
@@ -124,7 +126,8 @@
           "egress_apply",
           "egress_access",
           "relay_apply",
-          "component_upgrade_apply"
+          "component_upgrade_apply",
+          "front_apply"
         ]
       },
       "count": {
@@ -489,6 +492,15 @@
         "version",
         "action"
       ],
+      "front_state": [
+        "version",
+        "action"
+      ],
+      "front_plan": [
+        "version",
+        "action",
+        "payload"
+      ],
       "relay_plan": [
         "version",
         "action",
@@ -754,6 +766,16 @@
         "payload",
         "fingerprint"
       ],
+      "front_apply": [
+        "version",
+        "action",
+        "id",
+        "kind",
+        "count",
+        "interval",
+        "payload",
+        "fingerprint"
+      ],
       "component_upgrade_apply": [
         "version",
         "action",
@@ -832,6 +854,10 @@
       },
       "relay_apply": {
         "count": 3,
+        "interval": 1
+      },
+      "front_apply": {
+        "count": 5,
         "interval": 1
       },
       "component_upgrade_apply": {
@@ -999,6 +1025,24 @@
     "relay_preparing",
     "relay_applying",
     "relay_checking",
+    "front_preparing",
+    "front_installing",
+    "front_configuring",
+    "front_applying",
+    "front_checking",
+    "front_conflict",
+    "front_sni_conflict",
+    "front_address_missing",
+    "front_port_busy",
+    "front_in_use",
+    "front_missing",
+    "front_unsupported",
+    "front_package_failed",
+    "front_config_failed",
+    "front_service_failed",
+    "front_rollback_failed",
+    "front_busy",
+    "front_failed",
     "upgrade_preparing",
     "upgrade_downloading",
     "upgrade_backing_up",
@@ -1139,6 +1183,19 @@
     "relay_disable_first",
     "relay_missing",
     "relay_failed",
+    "front_conflict",
+    "front_sni_conflict",
+    "front_address_missing",
+    "front_port_busy",
+    "front_in_use",
+    "front_missing",
+    "front_unsupported",
+    "front_package_failed",
+    "front_config_failed",
+    "front_service_failed",
+    "front_rollback_failed",
+    "front_busy",
+    "front_failed",
     "upgrade_failed",
     "upgrade_conflict",
     "upgrade_checksum_failed",

@@ -89,6 +89,7 @@ TunHub — кроссплатформенное графическое прил�
 | `egress_config.py` | Формирование ссылок подключения и обратимое редактирование Xray-шаблона выхода |
 | `egress_network.py` | Перехват клиентских пакетов AWG через TPROXY без модификации трафика цепочки OUTPUT |
 | `egress_probe.py` | Локальные TCP/UDP пробы выхода через изолированный временный инстанс Xray |
+| `front.py` | Общий TLS-фронт на 443: свой экземпляр HAProxy (`tunhub-front.service`, `/etc/tunhub-front/`), группа и SNI-карта на каждый публичный IP, порт 80 (ACME/заглушка), runtime-маршруты без reload, RPC `front_state`/`front_plan`, задание `front_apply` |
 | `inbound_remove.py` | Атомарное удаление внешних инбаундов под защитой полных предварительных снимков |
 | `install.py` | Доверенный установщик runner: атомарная распаковка бандла в `/usr/local/lib/tunhub-runner/vN/` |
 | `managed_awg.py` | Слияние персональных пиров в native/Docker AWG с сохранением приватных ключей сервера |
@@ -106,7 +107,7 @@ TunHub — кроссплатформенное графическое прил�
 | `protocol_remove.py` | Удаление протокольных служб с карантином удалённых файлов для безопасного повтора |
 | `runner.py` | Основной исполняемый файл: диспетчер RPC-команд, цикл демона worker, база `Store` в SQLite |
 | `runner_incidents.py` | Ограниченный журнал аварийных завершений и чтение состояния systemd по SSH |
-| `runner_inspect.py` | Read-only предпроверка VPS (ОС, архитектура, systemd, порты, предшествующие версии runner) |
+| `runner_inspect.py` | Read-only предпроверка VPS (ОС, архитектура, systemd, порты, предшествующие версии runner); с v113 входит и в бандл runner: `web_listeners()` — кто держит 80/443 (HAProxy, nginx, фронт, другое) |
 | `server_reboot.py` | Безопасная однократная перезагрузка сервера с отслеживанием факта нового boot id |
 | `ssh_harden.py` | Усиление безопасности SSH (отключение паролей, смена порта) с защитой от блокировки (watchdog) |
 | `traffic.py` | Учёт трафика клиентов: счётчики 3x-ui (`client_traffics`), `awg show transfer`, метрики TrustTunnel по username; помесячные суммы за 12 месяцев и итог в `traffic.json`, RPC `traffic_read` |

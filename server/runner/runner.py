@@ -133,8 +133,9 @@ WORK_KINDS = tuple(kind for _, kind in WORK_PREFIXES)
 WORK_EXPIRED = 'expired'
 RESUME_SECONDS = 7 * 86400  # A failed install keeps its downloads for a resume this long.
 SWEEP_INTERVAL = 900
-# Jobs that run apt-get themselves (tt_certificate installs certbot).
-GUARD_APT_KINDS = ('apt_update', 'apt_upgrade', 'tt_certificate')
+# Jobs that run apt-get themselves (tt_certificate installs certbot,
+# front_apply haproxy).
+GUARD_APT_KINDS = ('apt_update', 'apt_upgrade', 'tt_certificate', 'front_apply')
 TABLES = (
     'CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, request TEXT NOT NULL, status TEXT NOT NULL, checkpoint INTEGER NOT NULL, sequence INTEGER NOT NULL, cancel INTEGER NOT NULL, created REAL NOT NULL)',
     'CREATE TABLE IF NOT EXISTS events (id TEXT NOT NULL, sequence INTEGER NOT NULL, event TEXT NOT NULL, PRIMARY KEY(id,sequence))',
@@ -284,6 +285,8 @@ def cleanup_job_transients(directory, job_id):
                     f'client-egress-{job_id}.json', f'tt-certificate-{job_id}.json',
                     # The relay intent holds the inbound rows (client UUIDs).
                     f'relay-{job_id}.json',
+                    # The front snapshot: its previous config, for a rollback.
+                    f'front-{job_id}.json',
                     f'recover-{job_id}.json'):
         for p in directory.glob(pattern):
             try:
@@ -652,6 +655,15 @@ class Store:
                 return self.response(error.code)
             except Exception:
                 return self.response('egress_failed')
+        if action in ('front_state', 'front_plan'):
+            import front
+            try:
+                value = front.public(self) if action == 'front_state' else front.plan(self, req)
+                return {**self.response('ok'), 'front': value}
+            except front.FrontError as error:
+                return self.response(error.code if error.code in SCHEMA['codes'] else 'front_failed')
+            except Exception:
+                return self.response('front_failed')
         if action in ('relay_state', 'relay_plan', 'relay_link'):
             import relay_inbound as relay
             try:
@@ -1184,6 +1196,34 @@ class Store:
                 # Applied or rolled back: a rolled back job never replays
                 # (another job may own these objects now), so its intent with
                 # the client UUID is no longer needed.
+                cleanup_job_transients(self.directory, job_id)
+            return .1
+        if req['kind'] == 'front_apply':
+            import front
+            task = front.FrontApply(self, req)
+            try:
+                if row['cancel']:
+                    task.rollback()
+                    status, code = 'cancelled', 'cancelled'
+                else:
+                    if pending:
+                        task.step(row['checkpoint'])
+                    if row['checkpoint'] + 1 < req['count']: return .1
+                    status, code = 'succeeded', 'succeeded'
+            except Exception as error:
+                if isinstance(error, front.FrontError) and error.code == 'front_busy' and not row['cancel']:
+                    return 1  # A runtime route holds the front lock for a moment.
+                # Codes and types only: command output may quote the config.
+                code = error.code if isinstance(error, front.FrontError) else 'front_failed'
+                if code not in SCHEMA['events']: code = 'front_failed'
+                status = 'cancelled' if row['cancel'] else 'failed'
+                try:
+                    task.rollback()
+                except Exception as failure:
+                    sys.stderr.write('[runner] front_apply rollback failed: %s\n' % type(failure).__name__)
+                    status, code = 'needs_attention', 'front_rollback_failed'
+            self.finish(job_id, status, code, req['count'])
+            if status in ('succeeded', 'cancelled', 'failed'):
                 cleanup_job_transients(self.directory, job_id)
             return .1
         if req['kind']=='server_reboot':

@@ -2802,6 +2802,326 @@ def ssh_guard_queue(ctx, vm, mutation=None):
     _guard_active(ctx)
 
 
+
+# ---------------------------------------------------------------- shared TLS front (HAProxy)
+
+# A guest tool: ClientHello senders (whole, split into TLS records, split into
+# TCP segments, with an X25519MLKEM768 key share), tagged TCP backends, a TLS
+# backend, an HTTP answer for ACME and a foreign listener.
+FRONT_TOOL = rb"""
+import json, os, socket, ssl, struct, sys, threading, time
+
+
+def hello(sni):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    conn = ctx.wrap_bio(incoming, outgoing, server_hostname=sni)
+    try:
+        conn.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    return outgoing.read()
+
+
+def ext(kind, body):
+    return struct.pack('>HH', kind, len(body)) + body
+
+
+def pq_hello(sni):
+    # The size and layout of a Chrome/Xray ClientHello with an X25519MLKEM768 share.
+    name = sni.encode()
+    exts = ext(0, struct.pack('>HBH', len(name) + 3, 0, len(name)) + name)
+    exts += ext(10, struct.pack('>HHH', 4, 0x11ec, 0x001d))
+    shares = struct.pack('>HH', 0x11ec, 1216) + os.urandom(1216) + struct.pack('>HH', 0x001d, 32) + os.urandom(32)
+    exts += ext(51, struct.pack('>H', len(shares)) + shares)
+    exts += ext(43, b'\x02\x03\x04') + ext(13, struct.pack('>H', 4) + b'\x04\x03\x08\x04')
+    body = b'\x03\x03' + os.urandom(32) + b'\x20' + os.urandom(32) + struct.pack('>H', 2) + b'\x13\x01' + b'\x01\x00'
+    body += struct.pack('>H', len(exts)) + exts
+    handshake = b'\x01' + struct.pack('>I', len(body))[1:] + body
+    return b'\x16\x03\x01' + struct.pack('>H', len(handshake)) + handshake
+
+
+def records(record, size):
+    # One ClientHello in several TLS records, as the fragment option of v2rayN/Happ sends it.
+    body, out = record[5:], b''
+    for i in range(0, len(body), size):
+        out += record[:3] + struct.pack('>H', len(body[i:i + size])) + body[i:i + size]
+    return out
+
+
+def send(host, sni, mode):
+    data = pq_hello(sni) if mode.startswith('pq') else b'GET / HTTP/1.0\r\n\r\n' if mode == 'http' else hello(sni)
+    if mode.startswith('frag') or mode.startswith('pqfrag'):
+        data = records(data, int(mode.split('frag')[1]))
+    try:
+        sock = socket.create_connection((host, 443), timeout=8)
+    except ConnectionRefusedError:
+        return 'refused'
+    try:
+        if mode == 'tcpsplit':
+            for i in range(0, len(data), 40):
+                sock.sendall(data[i:i + 40])
+                time.sleep(0.02)
+        else:
+            sock.sendall(data)
+        got = b''
+        while len(got) < 2:
+            chunk = sock.recv(64)
+            if not chunk:
+                break
+            got += chunk
+        return got.decode('ascii', 'replace') or 'closed'
+    except socket.timeout:
+        return 'timeout'
+    except ConnectionResetError:
+        return 'reset'
+    finally:
+        sock.close()
+
+
+def tls(host, sni):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    with socket.create_connection((host, 443), timeout=8) as raw:
+        with ctx.wrap_socket(raw, server_hostname=sni) as conn:
+            return conn.recv(16).decode()
+
+
+def http(host, path):
+    with socket.create_connection((host, 80), timeout=8) as sock:
+        sock.sendall(('GET %s HTTP/1.1\r\nHost: %s\r\n\r\n' % (path, host)).encode())
+        return sock.recv(4096).split(b'\r\n', 1)[0].decode()
+
+
+def serve(specs):
+    def tagged(server, tag, wrap):
+        while True:
+            conn, _ = server.accept()
+            def one(conn=conn):
+                try:
+                    conn.settimeout(10)
+                    if wrap is not None:
+                        conn = wrap.wrap_socket(conn, server_side=True)
+                        conn.sendall(tag)
+                    elif tag == b'HTTP':
+                        conn.recv(4096)
+                        conn.sendall(b'HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\ntoken')
+                    else:
+                        conn.recv(65536)
+                        conn.sendall(tag)
+                except (OSError, ssl.SSLError):
+                    pass
+                finally:
+                    conn.close()
+            threading.Thread(target=one, daemon=True).start()
+    for spec in specs:
+        address, port, tag = spec.split(',')[:3]
+        wrap = None
+        if spec.count(',') == 3:
+            wrap = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            wrap.load_cert_chain(spec.split(',')[3])
+        family = socket.AF_INET6 if ':' in address else socket.AF_INET
+        server = socket.socket(family)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind((address, int(port)))
+        server.listen(64)
+        threading.Thread(target=tagged, args=(server, tag.encode(), wrap), daemon=True).start()
+    while True:
+        time.sleep(3600)
+
+
+if __name__ == '__main__':
+    command = sys.argv[1]
+    if command == 'serve':
+        serve(sys.argv[2:])
+    elif command == 'send':
+        print(send(*sys.argv[2:5]))
+    elif command == 'tls':
+        print(tls(*sys.argv[2:4]))
+    elif command == 'http':
+        print(http(*sys.argv[2:4]))
+"""
+FRONT_A, FRONT_B, FRONT_FOREIGN, FRONT_V6 = '198.51.100.20', '198.51.100.21', '198.51.100.22', '2001:db8::20'
+FRONT_R1, FRONT_R2, FRONT_TT, FRONT_TLS = '1' * 32, '2' * 32, '3' * 32, '4' * 32
+FRONT_PROXY_SOCKET = os.environ.get('TUNHUB_VM_PROXY_SOCKET', '/tmp/thpx/proxy.sock')
+
+
+def _front_route(rid, kind, names, port):
+    return dict(id=rid, kind=kind, serverNames=names, port=port)
+
+
+def _front(ctx):
+    response = ctx.rpc(dict(version=1, action='front_state'))
+    return response.get('front') if response.get('code') == 'ok' else dict(code=response.get('code'))
+
+
+def _front_apply(ctx, label, groups=None, enabled=True, acme=0, timeout=900):
+    """Plan, then the front_apply job with the plan's fingerprint."""
+    state = _front(ctx)
+    value = dict(enabled=enabled, observedHash=state.get('observedHash'))
+    if enabled:
+        value.update(http=True, acmePort=acme, groups=groups or [])
+    payload = json.dumps(value)
+    plan = ctx.rpc(dict(version=1, action='front_plan', payload=payload))
+    ctx.check(plan.get('code') == 'ok', label + '_planned')
+    if plan.get('code') != 'ok':
+        print('front_plan:', plan.get('code'), flush=True)
+        return plan, None
+    request = dict(version=1, action='submit', id=secrets.token_hex(16), kind='front_apply', count=5, interval=1,
+                   payload=payload, fingerprint=plan['front']['fingerprint'])
+    job = ctx.rpc.run_job(request, timeout=timeout)
+    ctx.check(job['status'] == 'succeeded', label + '_applied')
+    if job['status'] != 'succeeded':
+        print('front_apply:', job['status'], lib.codes(job)[-3:], flush=True)
+    return plan, job
+
+
+def _front_call(ctx, expression):
+    """One front.py function of the installed runner, its result as JSON."""
+    source = ('import json, sys; sys.path.insert(0, %r); import front\n'
+              'try:\n    print(json.dumps(%s))\nexcept front.FrontError as error:\n    print(json.dumps(error.code))\n'
+              % (ctx.rpc.runner_dir, expression))
+    return json.loads(python(source, timeout=60).stdout)
+
+
+def _front_send(host, sni, mode='plain'):
+    return remote('python3 /root/front_tool.py send %s %s %s' % (host, sni, mode), check=False,
+                  timeout=60).stdout.decode().strip()
+
+
+def _front_workers():
+    main = remote('systemctl show -p MainPID --value tunhub-front', check=False).stdout.decode().strip()
+    workers = remote('pgrep -P %s' % main, check=False).stdout.decode().split() if main not in ('', '0') else []
+    return main, sorted(workers)
+
+
+def _guest_proxy(ctx):
+    """Guest internet for apt: host unix socket (outside this namespace) ->
+    127.0.0.1:3128 here -> 10.0.2.2:3128 in the guest."""
+    if not Path(FRONT_PROXY_SOCKET).exists():
+        raise RuntimeError('tls_front needs a proxy socket for the guest apt: %s (TUNHUB_VM_PROXY_SOCKET)'
+                           % FRONT_PROXY_SOCKET)
+    bridge = subprocess.Popen(['socat', 'TCP-LISTEN:3128,bind=127.0.0.1,reuseaddr,fork',
+                               'UNIX-CONNECT:' + FRONT_PROXY_SOCKET],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    upload(b'Acquire::http::Proxy "http://10.0.2.2:3128";\nAcquire::https::Proxy "http://10.0.2.2:3128";\n',
+           '/etc/apt/apt.conf.d/99regression-proxy', mode='644')
+    return bridge
+
+
+def tls_front(ctx, vm, mutation=None):
+    """The shared TLS front (stage 1, infrastructure only): HAProxy from apt,
+    one group per address, the same SNI on two addresses, variant (a) on
+    addresses without resources, an address left to a foreign listener,
+    ClientHello in several TLS records and with X25519MLKEM768, ACME on
+    port 80, a runtime route without a reload, then removal."""
+    vm.start(lib.new_overlay('tls-front', lib.BASE / 'golden.qcow2'))
+    bridge = None
+    try:
+        result = lib.install_runner(ctx.bundle)
+        ctx.check(result and result['active'] and active(), 'runner_installed')
+        bridge = _guest_proxy(ctx)
+        device = remote("ip -o -4 route show default | awk '{print $5; exit}'").stdout.decode().strip()
+        guest = remote("ip -4 -o addr show dev %s scope global | awk '{print $4}' | cut -d/ -f1 | head -1"
+                       % device).stdout.decode().strip()
+        remote('ip addr add %s/32 dev %s && ip addr add %s/32 dev %s && ip addr add %s/32 dev %s && '
+               'ip -6 addr add %s/128 dev %s nodad'
+               % (FRONT_A, device, FRONT_B, device, FRONT_FOREIGN, device, FRONT_V6, device))
+        upload(FRONT_TOOL, '/root/front_tool.py', mode='700')
+        remote('mkdir -p -m 700 /root/front && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 '
+               '-nodes -subj /CN=tls.example -days 2 -keyout /root/front/key.pem -out /root/front/cert.pem 2>/dev/null '
+               '&& cat /root/front/cert.pem /root/front/key.pem > /root/front/pair.pem')
+        remote('systemd-run --unit=regression-front-backends python3 /root/front_tool.py serve '
+               '127.0.0.1,29001,R1 127.0.0.1,29002,R2 127.0.0.1,29003,T1 127.0.0.1,29004,P1 '
+               '127.0.0.1,29011,TLS1,/root/front/pair.pem 127.0.0.1,29080,HTTP')
+        remote('systemd-run --unit=regression-front-foreign python3 /root/front_tool.py serve %s,443,XX'
+               % FRONT_FOREIGN)
+        before = _front(ctx)
+        by = {g['address']: g for g in before.get('groups', [])}
+        ctx.check(not before.get('enabled') and by.get(FRONT_FOREIGN, {}).get('tls') == 'busy'
+                  and by.get(FRONT_A, {}).get('tls') == 'free' and FRONT_V6 in by and guest in by, 'state_before')
+        groups = [dict(address=FRONT_A, default=None, routes=[
+                      _front_route(FRONT_R1, 'reality', ['Shop.Example', ''], 29001),
+                      _front_route(FRONT_TT, 'tt', ['tt.example'], 29003),
+                      _front_route(FRONT_TLS, 'tls', ['tls.example'], 29011)]),
+                  dict(address=FRONT_B, default=None, routes=[_front_route(FRONT_R2, 'reality', ['shop.example'], 29002)])]
+        clash = [dict(address=FRONT_A, default=None, routes=[
+            _front_route(FRONT_R1, 'reality', ['shop.example'], 29001),
+            _front_route(FRONT_TT, 'tt', ['SHOP.example'], 29003)])]
+        response = ctx.rpc(dict(version=1, action='front_plan', payload=json.dumps(dict(
+            enabled=True, observedHash=before.get('observedHash'), http=True, acmePort=0, groups=clash))))
+        ctx.check(response.get('code') == 'front_sni_conflict', 'sni_conflict_refused')
+        busy = [dict(address=FRONT_FOREIGN, default=None, routes=[_front_route(FRONT_R1, 'reality', ['a.example'], 29001)])]
+        response = ctx.rpc(dict(version=1, action='front_plan', payload=json.dumps(dict(
+            enabled=True, observedHash=before.get('observedHash'), http=True, acmePort=0, groups=busy))))
+        ctx.check(response.get('code') == 'front_port_busy', 'foreign_port_refused')
+        system_before = remote('systemctl is-enabled haproxy 2>&1; true', check=False).stdout.decode().strip()
+        plan, job = _front_apply(ctx, 'front', groups, acme=29080)
+        ctx.check(plan.get('front', {}).get('install') is True, 'plan_installs_haproxy')
+        ctx.check(_package('haproxy') == 'installed', 'haproxy_installed')
+        version = remote('haproxy -v | head -1', check=False).stdout.decode().strip()
+        print('HAProxy:', version, flush=True)
+        ctx.check(active('tunhub-front') and enabled('tunhub-front'), 'front_unit_active')
+        ctx.check(remote('systemctl show -p FragmentPath --value tunhub-front').stdout.decode().strip()
+                  == '/etc/systemd/system/tunhub-front.service', 'own_unit')
+        state = _front(ctx)
+        by = {g['address']: g for g in state.get('groups', [])}
+        ctx.check(state.get('active') and not state.get('drift'), 'state_matches_system')
+        ctx.check(by[FRONT_A]['actual'] == [['shop.example', 'tunhub_b29001'], ['tls.example', 'tunhub_b29011'],
+                                            ['tt.example', 'tunhub_b29003']], 'actual_routes_read')
+        ctx.check(by[FRONT_FOREIGN]['tls'] == 'busy' and by[FRONT_V6]['tls'] == 'front'
+                  and by[guest]['tls'] == 'front', 'groups_per_address')
+        # Routing by SNI; the same SNI on two addresses reaches two backends.
+        ctx.check(_front_send(FRONT_A, 'shop.example') == 'R1' and _front_send(FRONT_B, 'SHOP.example') == 'R2',
+                  'same_sni_two_groups')
+        ctx.check(_front_send(FRONT_A, 'tt.example') == 'T1', 'sni_route')
+        tls_tag = remote('python3 /root/front_tool.py tls %s tls.example' % FRONT_A, check=False).stdout.decode().strip()
+        ctx.check(tls_tag == 'TLS1', 'tls_backend_handshake')
+        ctx.check(_front_send(FRONT_A, 'unknown.example') == 'R1' and _front_send(FRONT_A, '-', 'http') == 'R1',
+                  'default_route_reality')
+        # Variant (a): accepted, closed after the ClientHello (no RST, no data).
+        ctx.check(_front_send(guest, 'shop.example') == 'closed' and _front_send(FRONT_V6, 'shop.example') == 'closed',
+                  'variant_a_closes')
+        ctx.check(_front_send(FRONT_FOREIGN, 'shop.example') == 'XX', 'foreign_listener_untouched')
+        ctx.check(_front_send(FRONT_A, 'tt.example', 'pq') == 'T1', 'x25519mlkem768_hello')
+        ctx.check(_front_send(FRONT_A, 'tt.example', 'pqfrag512') == 'T1', 'records_sni_in_first')
+        ctx.check(_front_send(FRONT_A, 'tt.example', 'tcpsplit') == 'T1', 'tcp_segments')
+        split = _front_send(FRONT_A, 'tt.example', 'frag100')
+        print('ClientHello in 100-byte TLS records ->', split, '(T1: SNI parsed, R1: default route)', flush=True)
+        ctx.check(split in ('T1', 'R1'), 'records_sni_split_default_or_routed')
+        stub = remote('python3 /root/front_tool.py http %s /' % FRONT_B, check=False).stdout.decode().strip()
+        acme = remote('python3 /root/front_tool.py http %s /.well-known/acme-challenge/t' % FRONT_V6,
+                      check=False).stdout.decode().strip()
+        ctx.check(stub.startswith('HTTP/1.0 404') and acme.startswith('HTTP/1.0 200'), 'port_80_stub_and_acme')
+        # A runtime route: no reload, the same workers.
+        workers = _front_workers()
+        slot = _front_call(ctx, "front.runtime_add(%r, 'probe.example', 29004, ttl=120)" % FRONT_B)
+        ctx.check(slot == 0 and _front_send(FRONT_B, 'probe.example') == 'P1', 'runtime_route')
+        ctx.check(_front_workers() == workers and workers[1], 'runtime_route_without_reload')
+        ctx.check(not _front(ctx).get('drift'), 'runtime_route_in_state')
+        ctx.check(_front_call(ctx, "front.runtime_remove(%r, 'probe.example')" % FRONT_B) is True
+                  and _front_send(FRONT_B, 'probe.example') == 'R2', 'runtime_route_removed')
+        # Removal: resources leave first (later stages), then the whole front.
+        response = ctx.rpc(dict(version=1, action='front_plan', payload=json.dumps(dict(
+            enabled=False, observedHash=_front(ctx).get('observedHash')))))
+        ctx.check(response.get('code') == 'front_in_use', 'removal_needs_no_routes')
+        _front_apply(ctx, 'empty', [])
+        ctx.check(_front_send(FRONT_A, 'shop.example') == 'closed', 'empty_front_variant_a')
+        _front_apply(ctx, 'removed', enabled=False)
+        gone = remote('test ! -e /etc/tunhub-front && test ! -e /etc/systemd/system/tunhub-front.service '
+                      '&& test ! -e /var/lib/tunhub-runner/front.json', check=False).returncode == 0
+        ctx.check(gone and not active('tunhub-front'), 'front_removed')
+        ctx.check(_front_send(FRONT_A, 'shop.example') == 'refused', 'port_free_after_removal')
+        ctx.check(_package('haproxy') == 'installed' and remote('systemctl is-enabled haproxy 2>&1; true',
+                  check=False).stdout.decode().strip() in ('enabled', 'disabled'), 'package_kept')
+        print('system haproxy.service before/after install:', system_before, flush=True)
+    finally:
+        if bridge is not None:
+            bridge.terminate()
+            bridge.wait(10)
+
+
 SCENARIOS = {
     'runner_upgrade': dict(run=runner_upgrade, timeout=900,
                            mutations={'installer_drops_jobs_db': 'upgrade_preserves_old_job'}),
@@ -2855,6 +3175,7 @@ SCENARIOS = {
                                 mutations={'keep_lock_held': 'installs_after_lock_released'}),
     'ssh_guard_queue': dict(run=ssh_guard_queue, timeout=900,
                             mutations={'no_queued_job': 'install_waits_for_queue'}),
+    'tls_front': dict(run=tls_front, timeout=1500, mutations={}),
     # Measurement only (--only xray_cold_start), not part of the default order.
     'xray_cold_start': dict(run=xray_cold_start, timeout=1500, mutations={}),
 }
@@ -2862,4 +3183,4 @@ ORDER = ['runner_upgrade', 'runner_incidents', 'ssh_guard_fresh', 'ssh_guard_swi
          'ssh_guard_removed', 'ssh_guard_ports', 'ssh_guard_interrupt', 'ssh_guard_queue', 'protocols', 'inbound_isolation', 'tt_metrics_upgrade', 'tt_certificate_takeover', 'tt_listen_move', 'reality_target', 'reality_target_lend',
          'vless_hot_clients', 'inbound_readiness', 'tt_component_update', 'tt_update_rollback', 'awg_update_rollback',
          'tt_update_window', 'awg_update_window',
-         'upgrade_rollback', 'reboot']
+         'tls_front', 'upgrade_rollback', 'reboot']
