@@ -6638,6 +6638,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get onboardingSudoCheckBody => 'Tap Check.';
 
   @override
+  String get featureEnabled => 'Enabled';
+
+  @override
   String get sshGuardTitle => 'SSH brute-force protection';
 
   @override
@@ -6704,9 +6707,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get sshGuardTurningOn => 'Turning on…';
-
-  @override
-  String get sshGuardSwitch => 'Protection on';
 
   @override
   String get sshGuardDisabledHint =>

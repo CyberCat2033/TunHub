@@ -6662,6 +6662,9 @@ class AppLocalizationsRu extends AppLocalizations {
   String get onboardingSudoCheckBody => 'Нажмите «Проверить».';
 
   @override
+  String get featureEnabled => 'Включено';
+
+  @override
   String get sshGuardTitle => 'Защита SSH от подбора пароля';
 
   @override
@@ -6728,9 +6731,6 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get sshGuardTurningOn => 'Включается…';
-
-  @override
-  String get sshGuardSwitch => 'Защита включена';
 
   @override
   String get sshGuardDisabledHint =>

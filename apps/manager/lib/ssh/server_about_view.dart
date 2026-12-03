@@ -67,6 +67,7 @@ class ServerAboutView extends StatelessWidget {
         children: [
           clientEgress ??
               ClientEgressCard(controller: c.runner, vpn: vpn, motion: motion),
+          SshGuardTile(controller: c, motion: motion),
           if (vpn case final vpn?)
             ServerServiceModeSection(
               vpn: vpn,
@@ -75,14 +76,7 @@ class ServerAboutView extends StatelessWidget {
               relay: c.runner.relayInbounds.isNotEmpty,
               motion: motion,
             ),
-          AppSettingsSection(
-            child: Column(
-              children: [
-                RunnerIncidentsTile(controller: c),
-                SshGuardTile(controller: c, motion: motion),
-              ],
-            ),
-          ),
+          AppSettingsSection(child: RunnerIncidentsTile(controller: c)),
           AppSettingsSection(
             title: l.uiPublicAddresses,
             // Diagnostics check these addresses and show the result under

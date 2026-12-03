@@ -124,11 +124,8 @@ void main() {
           switchable.contains(phase) ? findsOneWidget : findsNothing,
           reason: phase,
         );
-        expect(
-          find.byIcon(Icons.chevron_right),
-          switchable.contains(phase) ? findsNothing : findsOneWidget,
-          reason: phase,
-        );
+        // The card opens its details whatever the phase.
+        expect(find.byIcon(Icons.chevron_right), findsOneWidget, reason: phase);
         expect(
           find.byKey(const ValueKey('ssh-guard-retry')),
           retryable.contains(phase) ? findsOneWidget : findsNothing,

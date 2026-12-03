@@ -83,6 +83,22 @@ class _ClientEgressCardState extends State<ClientEgressCard> {
     }
   }
 
+  /// On asks for the settings first; off applies at once.
+  Future<void> toggle(bool value) async {
+    if (value) {
+      await configure();
+      return;
+    }
+    final c = widget.controller;
+    final ok = await c.applyEgress(enabled: false, uri: '');
+    if (ok) {
+      unawaited(widget.catalog?.egressFollower?.clear(c.serverId));
+    }
+    if (!ok && mounted) {
+      setState(() => issue = c.responseCode ?? 'egress_failed');
+    }
+  }
+
   /// Brings the exit to the current link of the inbound it was issued
   /// from, asking for panel logins as needed.
   Future<void> follow() async {
@@ -131,113 +147,79 @@ class _ClientEgressCardState extends State<ClientEgressCard> {
           (c.responseCode?.startsWith('egress_') == true
               ? c.responseCode
               : null);
-      return AppSettingsSection(
-        key: const ValueKey('client-egress-card'),
-        title: l.egressTitle,
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  const Icon(Icons.alt_route),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      l.egressTitle,
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                  ),
-                  Switch(
-                    key: const ValueKey('client-egress-switch'),
-                    value: enabled,
-                    onChanged: busy || !c.canRequestAction
-                        ? null
-                        : (value) async {
-                            if (value) {
-                              await configure();
-                              return;
-                            }
-                            final ok = await c.applyEgress(
-                              enabled: false,
-                              uri: '',
-                            );
-                            if (ok) {
-                              unawaited(follower?.clear(c.serverId));
-                            }
-                            if (!ok && mounted) {
-                              setState(
-                                () => issue = c.responseCode ?? 'egress_failed',
-                              );
-                            }
-                          },
-                  ),
-                ],
-              ),
-              Text(
-                info == null
-                    ? l.egressUnknown
-                    : enabled
-                    ? '${info['name']}'
-                    : l.egressDirect,
-              ),
-              // Relay inbounds leave directly whatever the egress is.
-              if (c.relayInbounds.isNotEmpty)
-                Text(
-                  l.relayDirectCount(c.relayInbounds.length),
-                  key: const ValueKey('client-egress-relay'),
-                ),
-              // A finished apply needs no line; a running or failed one
-              // does, with the ring while work on this card runs.
-              if (jobLabel != null || busy && !dialogOpen)
-                Padding(
-                  padding: const EdgeInsets.only(top: 8),
-                  child: AppBusyLine(
-                    busy: busy && !dialogOpen,
-                    keepLabel: jobLabel != null,
-                    label: jobLabel ?? l.serverBusyRequest,
-                  ),
-                ),
-              if (stale)
-                AppNotice(
-                  key: const ValueKey('client-egress-stale'),
-                  title: l.egressFollowStale,
-                  message: egressIssue(l, follower!.stale[c.serverId]!),
-                  icon: Icons.sync_problem_outlined,
-                  margin: const EdgeInsets.only(top: 8),
-                  action: FilledButton.tonal(
-                    key: const ValueKey('client-egress-follow'),
-                    onPressed: busy ? null : follow,
-                    child: Text(l.egressFollowUpdate),
-                  ),
-                ),
-              if (failure != null)
-                AppNotice(
-                  message: egressIssue(l, failure),
-                  error: true,
-                  margin: const EdgeInsets.only(top: 8),
-                ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 4,
-                children: [
-                  TextButton.icon(
-                    key: const ValueKey('client-egress-configure'),
-                    onPressed: busy || !c.canRequestAction ? null : configure,
-                    icon: const Icon(Icons.settings_outlined),
-                    label: Text(l.egressConfigure),
-                  ),
-                  if (issue == 'egress_panel_required')
-                    TextButton(
-                      onPressed: busy ? null : () => c.installOrUpdate('panel'),
-                      child: Text(l.egressInstallPanel),
-                    ),
-                ],
-              ),
-            ],
+      final ready = !busy && c.canRequestAction;
+      final lines = [
+        // Relay inbounds leave directly whatever the egress is.
+        if (c.relayInbounds.isNotEmpty)
+          Text(
+            l.relayDirectCount(c.relayInbounds.length),
+            key: const ValueKey('client-egress-relay'),
           ),
+        // A finished apply needs no line; a running or failed one
+        // does, with the ring while work on this card runs.
+        if (jobLabel != null || busy && !dialogOpen)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: AppBusyLine(
+              busy: busy && !dialogOpen,
+              keepLabel: jobLabel != null,
+              label: jobLabel ?? l.serverBusyRequest,
+            ),
+          ),
+        if (stale)
+          AppNotice(
+            key: const ValueKey('client-egress-stale'),
+            title: l.egressFollowStale,
+            message: egressIssue(l, follower!.stale[c.serverId]!),
+            icon: Icons.sync_problem_outlined,
+            margin: const EdgeInsets.only(top: 8),
+            action: FilledButton.tonal(
+              key: const ValueKey('client-egress-follow'),
+              onPressed: busy ? null : follow,
+              child: Text(l.egressFollowUpdate),
+            ),
+          ),
+        if (failure != null)
+          AppNotice(
+            message: egressIssue(l, failure),
+            error: true,
+            margin: const EdgeInsets.only(top: 8),
+            action: failure == 'egress_panel_required'
+                ? FilledButton.tonal(
+                    key: const ValueKey('client-egress-install-panel'),
+                    onPressed: busy ? null : () => c.installOrUpdate('panel'),
+                    child: Text(l.egressInstallPanel),
+                  )
+                : null,
+          ),
+      ];
+      // The card opens the settings; its switch turns the egress on (via
+      // the same settings) or off. Spaced like the sections around it.
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 24),
+        child: ResourceTile(
+          key: const ValueKey('client-egress-card'),
+          storageId: 'client-egress',
+          leading: const Icon(Icons.alt_route),
+          title: l.egressTitle,
+          subtitle: info == null
+              ? l.egressUnknown
+              : enabled
+              ? '${info['name']}'
+              : l.egressDirect,
+          chevron: true,
+          onTap: ready ? configure : null,
+          tapHint: l.egressConfigure,
+          badge: l.featureEnabled,
+          switchValue: enabled,
+          switchKey: const ValueKey('client-egress-switch'),
+          onBadgeTap: ready ? () => toggle(!enabled) : null,
+          subtitleContent: lines.isEmpty
+              ? null
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: lines,
+                ),
         ),
       );
     },

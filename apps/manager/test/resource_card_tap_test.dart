@@ -94,8 +94,13 @@ void main() {
           onTapHint: 'Edit',
           hasFocusAction: true,
           isFocusable: true,
-          label: 'VLESS\nXHTTP · REALITY\nNote\nEnabled',
+          label: 'VLESS\nXHTTP · REALITY\nNote',
         ),
+      );
+      // The label names the switch rather than the card.
+      expect(
+        tester.getSemantics(find.byKey(const ValueKey('resource-switch-tile'))),
+        isSemantics(label: 'Enabled', hasToggledState: true),
       );
       handle.dispose();
     });

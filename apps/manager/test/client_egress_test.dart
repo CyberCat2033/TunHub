@@ -313,8 +313,12 @@ void main() {
     expect(find.textContaining('192.0.2.10'), findsNothing);
     expect(find.textContaining('ms'), findsNothing);
     expect(find.byKey(const ValueKey('client-egress-check')), findsNothing);
+    // The card itself opens the settings, as its chevron shows.
     expect(
-      find.byKey(const ValueKey('client-egress-configure')),
+      find.descendant(
+        of: find.byKey(const ValueKey('client-egress-card')),
+        matching: find.byIcon(Icons.chevron_right),
+      ),
       findsOneWidget,
     );
     await tester.pumpWidget(const SizedBox());

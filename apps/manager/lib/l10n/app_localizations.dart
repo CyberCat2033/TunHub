@@ -11390,6 +11390,12 @@ abstract class AppLocalizations {
   /// **'Tap Check.'**
   String get onboardingSudoCheckBody;
 
+  /// No description provided for @featureEnabled.
+  ///
+  /// In en, this message translates to:
+  /// **'Enabled'**
+  String get featureEnabled;
+
   /// No description provided for @sshGuardTitle.
   ///
   /// In en, this message translates to:
@@ -11509,12 +11515,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Turning on…'**
   String get sshGuardTurningOn;
-
-  /// No description provided for @sshGuardSwitch.
-  ///
-  /// In en, this message translates to:
-  /// **'Protection on'**
-  String get sshGuardSwitch;
 
   /// No description provided for @sshGuardDisabledHint.
   ///

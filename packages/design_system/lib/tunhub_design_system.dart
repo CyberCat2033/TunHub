@@ -2123,9 +2123,30 @@ class ResourceTile extends StatelessWidget {
     this.selecting = false,
     this.onTap,
     this.tapHint,
+    this.leading,
+    this.subtitleContent,
+    this.chevron = false,
+    this.switchKey,
+    this.switchDisabledReason,
     super.key,
   });
   final String title, subtitle, storageId;
+
+  /// An icon before the title, as a list row has.
+  final Widget? leading;
+
+  /// Lines under [subtitle] that are more than text: progress, a notice.
+  final Widget? subtitleContent;
+
+  /// Shows that a tap on the card opens something. The chevron is part of
+  /// the card's tap target, not a control of its own.
+  final bool chevron;
+
+  /// Replaces the default `resource-switch-<storageId>` key of the switch.
+  final Key? switchKey;
+
+  /// Why the switch is unavailable, as its tooltip, while it is.
+  final String? switchDisabledReason;
   final List<Widget> details;
 
   /// Short states under the subtitle, e.g. [AppBadge]s of a resource class.
@@ -2183,8 +2204,16 @@ class ResourceTile extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          // Actions sit at the title; an icon and a chevron alone are
+          // centred on the summary, as in a list row.
+          crossAxisAlignment: actions == null
+              ? CrossAxisAlignment.center
+              : CrossAxisAlignment.start,
           children: [
+            if (leading case final leading?) ...[
+              leading,
+              const SizedBox(width: AppLayout.gap),
+            ],
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -2199,6 +2228,10 @@ class ResourceTile extends StatelessWidget {
                     const SizedBox(height: 5),
                     Text(subtitle),
                   ],
+                  if (subtitleContent case final content?) ...[
+                    if (subtitle.isNotEmpty) const SizedBox(height: 5),
+                    content,
+                  ],
                   if (tags.isNotEmpty) ...[
                     const SizedBox(height: AppLayout.smallGap),
                     Wrap(spacing: 8, runSpacing: 4, children: tags),
@@ -2207,6 +2240,11 @@ class ResourceTile extends StatelessWidget {
               ),
             ),
             if (actions case final actions?) _own(actions),
+            if (chevron)
+              const Padding(
+                padding: EdgeInsetsDirectional.only(start: AppLayout.smallGap),
+                child: ExcludeSemantics(child: Icon(Icons.chevron_right)),
+              ),
           ],
         ),
         if (details.isNotEmpty || badge != null || note != null) ...[
@@ -2224,25 +2262,33 @@ class ResourceTile extends StatelessWidget {
               if (badge != null)
                 switchValue != null
                     ? _own(
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              badge!,
-                              style: Theme.of(context).textTheme.labelLarge,
-                            ),
-                            const SizedBox(width: AppLayout.smallGap),
-                            if (badgeBusy)
-                              const AppBusyIcon(size: 20)
-                            else
-                              Switch(
-                                key: ValueKey('resource-switch-$storageId'),
-                                value: switchValue!,
-                                onChanged: onBadgeTap == null
-                                    ? null
-                                    : (_) => onBadgeTap!(),
+                        // The label names the switch for a screen reader.
+                        MergeSemantics(
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                badge!,
+                                style: Theme.of(context).textTheme.labelLarge,
                               ),
-                          ],
+                              const SizedBox(width: AppLayout.smallGap),
+                              if (badgeBusy)
+                                const AppBusyIcon(size: 20)
+                              else
+                                AppDisabledReason(
+                                  reason: switchDisabledReason,
+                                  child: Switch(
+                                    key:
+                                        switchKey ??
+                                        ValueKey('resource-switch-$storageId'),
+                                    value: switchValue!,
+                                    onChanged: onBadgeTap == null
+                                        ? null
+                                        : (_) => onBadgeTap!(),
+                                  ),
+                                ),
+                            ],
+                          ),
                         ),
                       )
                     : onBadgeTap == null && !badgeBusy

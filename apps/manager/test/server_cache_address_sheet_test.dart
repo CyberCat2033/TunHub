@@ -23,7 +23,7 @@ void main() {
   );
 
   testWidgets(
-    'offline About displays cached IPs, traffic and disk under egress heading',
+    'offline About displays cached IPs, traffic and disk under the egress card',
     (tester) async {
       tester.view.physicalSize = const Size(390, 1200);
       tester.view.devicePixelRatio = 1;
@@ -70,7 +70,8 @@ void main() {
       expect(find.text('1.0 KiB'), findsOneWidget);
       expect(find.text('2.0 KiB'), findsOneWidget);
       expect(find.text('1.0 GiB'), findsOneWidget);
-      expect(find.text(l.egressTitle), findsNWidgets(2));
+      // The egress card names itself; no section heading repeats it.
+      expect(find.text(l.egressTitle), findsOneWidget);
       expect(find.textContaining('Previous observation'), findsNothing);
       expect(find.textContaining('9/16/2026'), findsNothing);
       expect(tester.takeException(), isNull);

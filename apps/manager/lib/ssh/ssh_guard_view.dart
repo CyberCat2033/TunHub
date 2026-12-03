@@ -10,12 +10,12 @@ import '../runner/runner_panel.dart';
 import 'ssh_controller.dart';
 import 'ssh_panel.dart';
 
-/// The row of the server's guard against SSH password guessing: its on/off
+/// The card of the server's guard against SSH password guessing: its on/off
 /// switch, its state in words when the switch alone does not tell it, and
-/// Retry / Install where the person may ask for it. The numbers (rule,
-/// ports, banned addresses, the failure) live in its details. Hidden while the state is unknown or the runner does not offer
-/// the guard. While the row is shown, the guard is read and, as long as the
-/// runner works on it, read again.
+/// Retry / Install where the person may ask for it. A tap opens the numbers
+/// (rule, ports, banned addresses, the failure). Hidden while the state is
+/// unknown or the runner does not offer the guard. While the card is shown,
+/// the guard is read and, as long as the runner works on it, read again.
 class SshGuardTile extends StatefulWidget {
   const SshGuardTile({
     required this.controller,
@@ -112,31 +112,42 @@ class _SshGuardTileState extends State<SshGuardTile> {
               ),
             ),
         ];
-        return ListTile(
-          key: const ValueKey('ssh-guard'),
-          leading: Icon(
-            state.phase == SshGuardPhase.disabled && !state.switching
-                ? Icons.remove_moderator_outlined
-                : Icons.shield_outlined,
-            color: failure ? colors.error : null,
-          ),
-          title: Text(l.sshGuardTitle),
-          subtitle: lines.isEmpty
-              ? null
-              : Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: lines,
-                ),
-          // The one on/off of the guard, on the row as Internet egress has
-          // it; the details only describe it.
-          trailing: state.switchable
-              ? SshGuardSwitch(controller: c)
-              : const Icon(Icons.chevron_right),
-          onTap: () => showAppAdaptiveDetails(
-            context,
+        final reason = _actionReason(l, c);
+        // The card opens the details; its switch is the one on/off of the
+        // guard. Spaced like the sections around it.
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 24),
+          child: ResourceTile(
+            key: const ValueKey('ssh-guard'),
+            storageId: 'ssh-guard',
+            leading: Icon(
+              state.phase == SshGuardPhase.disabled && !state.switching
+                  ? Icons.remove_moderator_outlined
+                  : Icons.shield_outlined,
+              color: failure ? colors.error : null,
+            ),
             title: l.sshGuardTitle,
-            builder: (context) =>
-                _SshGuardDetails(controller: c, motion: widget.motion),
+            subtitle: '',
+            subtitleContent: lines.isEmpty
+                ? null
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: lines,
+                  ),
+            chevron: true,
+            onTap: () => showAppAdaptiveDetails(
+              context,
+              title: l.sshGuardTitle,
+              builder: (context) =>
+                  _SshGuardDetails(controller: c, motion: widget.motion),
+            ),
+            badge: state.switchable ? l.featureEnabled : null,
+            switchValue: state.enabled,
+            switchKey: const ValueKey('ssh-guard-switch'),
+            switchDisabledReason: reason,
+            onBadgeTap: reason == null && !guard.acting
+                ? () => _setSshGuard(context, c, !state.enabled)
+                : null,
           ),
         );
       },
@@ -171,49 +182,26 @@ class SshGuardRetryButton extends StatelessWidget {
   }
 }
 
-/// The person's on/off for the app's own guard, on its row; turning it off
-/// asks first.
-class SshGuardSwitch extends StatelessWidget {
-  const SshGuardSwitch({required this.controller, super.key});
-  final SshController controller;
-
-  Future<void> _set(BuildContext context, bool enabled) async {
-    final l = AppLocalizations.of(context);
-    final guard = controller.runner.sshGuard;
-    if (!enabled &&
-        !await confirmAppDanger(
-          context,
-          title: l.sshGuardOffTitle,
-          message: l.sshGuardOffMessage,
-          confirmLabel: l.sshGuardOffConfirm,
-          cancelLabel: l.sshCancel,
-          confirmKey: const ValueKey('ssh-guard-off-confirm'),
-        )) {
-      return;
-    }
-    await guard.setEnabled(enabled);
+/// The person's on/off for the app's own guard; turning it off asks first.
+Future<void> _setSshGuard(
+  BuildContext context,
+  SshController controller,
+  bool enabled,
+) async {
+  final l = AppLocalizations.of(context);
+  final guard = controller.runner.sshGuard;
+  if (!enabled &&
+      !await confirmAppDanger(
+        context,
+        title: l.sshGuardOffTitle,
+        message: l.sshGuardOffMessage,
+        confirmLabel: l.sshGuardOffConfirm,
+        cancelLabel: l.sshCancel,
+        confirmKey: const ValueKey('ssh-guard-off-confirm'),
+      )) {
+    return;
   }
-
-  @override
-  Widget build(BuildContext context) {
-    final l = AppLocalizations.of(context);
-    final guard = controller.runner.sshGuard, state = guard.state;
-    if (state == null || !state.switchable) return const SizedBox.shrink();
-    final reason = _actionReason(l, controller);
-    return AppDisabledReason(
-      reason: reason,
-      child: Semantics(
-        label: l.sshGuardSwitch,
-        child: Switch(
-          key: const ValueKey('ssh-guard-switch'),
-          value: state.enabled,
-          onChanged: reason == null && !guard.acting
-              ? (value) => _set(context, value)
-              : null,
-        ),
-      ),
-    );
-  }
+  await guard.setEnabled(enabled);
 }
 
 /// Why the guard's actions (Retry, Unblock, on/off) cannot be asked for now, or
