@@ -286,7 +286,7 @@ def cleanup_job_transients(directory, job_id):
                     # The relay intent holds the inbound rows (client UUIDs).
                     f'relay-{job_id}.json',
                     # The front snapshot: its previous config, for a rollback.
-                    f'front-{job_id}.json', f'vless-front-{job_id}.json',
+                    f'front-{job_id}.json', f'vless-front-{job_id}.json', f'tt-front-{job_id}.json',
                     f'recover-{job_id}.json'):
         for p in directory.glob(pattern):
             try:
@@ -366,9 +366,10 @@ def resumable(store, row, request, required=None):
         return False  # Every step ran (a window rolled it back): a new attempt checks anew.
     if kind in WORK_KINDS and work_expired(store.directory, row['id'], kind):
         return False  # Its downloads and backups are gone: a new plan installs afresh.
-    if kind == 'vless_apply' and row['checkpoint'] > 0:
+    if kind in ('vless_apply', 'tt_apply') and row['checkpoint'] > 0:
+        import tt_front
         import vless_front
-        if vless_front.rolled_back(store.directory, row['id']):
+        if (vless_front if kind == 'vless_apply' else tt_front).rolled_back(store.directory, row['id']):
             return False  # Rows and front were put back: a new plan applies anew.
     if kind == 'egress_access' and row['checkpoint'] > 0 and \
             not (store.directory / ('egress-access-' + row['id'] + '.json')).is_file():
@@ -1272,9 +1273,11 @@ class Store:
                 # A step failed and its undo had not finished (lock busy or a
                 # worker restart): finish the undo, never repeat the step.
                 return self.recover_step(task, req, row, json.loads(marker.read_text())['code'], marker)
-            if row['cancel'] and req['kind'] == 'vless_apply' and 0 < row['checkpoint'] < req['count']:
+            if row['cancel'] and req['kind'] in ('vless_apply', 'tt_apply') and 0 < row['checkpoint'] < req['count']:
+                import tt_front
                 import vless_front
-                if vless_front.transactional(vless_front.read(self, job_id)):
+                shared = vless_front if req['kind'] == 'vless_apply' else tt_front
+                if shared.transactional(shared.read(self, job_id)):
                     # Behind the shared front a half-done job breaks connections: undo it.
                     from panel import atomic_file
                     atomic_file(marker, json.dumps(dict(code='cancelled')).encode())

@@ -204,6 +204,8 @@ class ConfigTests(FrontTestCase):
                                             'www.shop.example tunhub_b20001\n')
         self.assertEqual(maps[gb + '.map'], 'shop.example tunhub_b20002\n')
         self.assertEqual(maps[gc + '.map'], '')
+        # Old workers left by a reload (long-lived tunnels) end after 30 min.
+        self.assertIn('\n    stats timeout 30s\n    hard-stop-after 30m\n\ndefaults\n', config)
         self.assertIn('frontend tls_%s\n    bind 203.0.113.5:443\n    tcp-request inspect-delay 5s\n'
                       '    tcp-request content accept if { req.ssl_hello_type 1 }\n'
                       '    use_backend %%[req.ssl_sni,lower,map(%s,tunhub_b20001)]\n'

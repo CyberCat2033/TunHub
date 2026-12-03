@@ -3300,6 +3300,130 @@ store.close()
             bridge.wait(10)
 
 
+def tls_front_tt(ctx, vm, mutation=None):
+    """Stage 3 of the shared TLS front: TrustTunnel behind it. The TT
+    fixture serves directly on address A:443 with QUIC; a VLESS REALITY
+    inbound on A:443 needs the device's confirmation and moves TT behind a
+    new front with it: TT then listens on 127.0.0.1 over TCP only (no UDP
+    443 any more), stays confirmed, and Mihomo passes through the front to
+    both. TT's own next job changes nothing. Port 80: the front routes
+    /.well-known/acme-challenge/ to a listener on its ACME port (where
+    certbot answers through the front); public ACME is not checked here."""
+    disk = _ensure_protocols_disk(ctx, vm)
+    meta = _load_meta()
+    vm.start(lib.new_overlay('tls-front-tt', disk))
+    bridge, tunnels = None, []
+    try:
+        bridge = _guest_proxy(ctx)
+        remote('for f in /etc/apt/sources.disabled/*.sources; do [ -e "$f" ] && mv "$f" /etc/apt/sources.list.d/; done; '
+               '[ -e /etc/apt/sources.disabled/sources.list ] && mv /etc/apt/sources.disabled/sources.list /etc/apt/; true')
+        device = remote("ip -o -4 route show default | awk '{print $5; exit}'").stdout.decode().strip()
+        remote('ip addr add %s/32 dev %s' % (FRONT_A, device))
+        remote("grep -q ' vless.test$' /etc/hosts || echo '10.0.2.2 vless.test' >> /etc/hosts")
+        proc, local = _ssh_tunnel(FRONT_A)
+        tunnels.append(proc)
+        raw = next(s for s in meta['vless_specs'] if s['id'] == VLESS_RAW_ID)
+        v1 = dict(raw, id=FRONT_V1, name='Front VLESS', listen=FRONT_A, port=443, endpoint='127.0.0.1',
+                  externalPort=local, sni='vless.test', target=raw['target'])
+        endpoint = dict(_tt_spec(), listen=FRONT_A, port=443, endpoint='127.0.0.1', externalPort=local, quic=True)
+
+        def tt_payload(front=None, quic=True):
+            payload = dict(_tt_payload(USERS), resources=[dict(endpoint, quic=quic)])
+            if front is not None:
+                payload['front'] = front
+            return payload
+
+        def vless_payload(front=None):
+            payload = dict(version=1, workspaceId=WORKSPACE, panelId=PANEL_ID, users=VLESS_USERS,
+                           resources=meta['vless_specs'] + [v1])
+            if front is not None:
+                payload['front'] = front
+            return payload
+
+        def listeners(kind):
+            out = remote("ss -Hl%sn 'sport = :443' | awk '{print $4}'" % kind, check=False).stdout.decode()
+            return sorted(set(out.split()))
+
+        def passes(rid, label, quic=True):
+            _, vless_obs, tt_obs, awg_obs = _fetch_live_workspace(ctx, meta)
+            ws = _compiler_workspace(meta['vless_specs'] + [v1], vless_obs, dict(endpoint, quic=quic), tt_obs,
+                                     meta['awg_spec'], awg_obs)
+            return all(_check_traffic(ctx, ws, rid, label))
+
+        with lib.EchoFixtures(lib.BASE / 'protocols-tls'):
+            plan = ctx.rpc(dict(version=1, action='tt_plan', id=WORKSPACE, payload=json.dumps(tt_payload())))
+            ctx.check('front' not in plan.get('tt', {}), 'tt_direct_without_front')
+            _tt_apply(ctx, tt_payload(), 'tt_direct')
+            ctx.check(FRONT_A + ':443' in listeners('t') and FRONT_A + ':443' in listeners('u'), 'tt_direct_tcp_and_quic')
+            # No traffic check here: a profile with QUIC dials UDP, which the
+            # SSH tunnel to the guest does not carry. Behind the front it does.
+            old = ctx.rpc(dict(version=1, action='vless_plan', id=PANEL_ID, payload=json.dumps(vless_payload())))
+            ctx.check(old.get('code') == 'vless_port_busy', 'device_without_front_refused')
+            asked = ctx.rpc(dict(version=1, action='vless_plan', id=PANEL_ID, payload=json.dumps(vless_payload(False))))
+            shown = asked.get('vlessPlan', {}).get('front', {})
+            ctx.check(shown.get('required') and shown.get('create')
+                      and shown.get('moves') == [dict(id=TT_RES_ID, protocol='tt', address=FRONT_A)]
+                      and shown.get('quicOff') == [TT_RES_ID], 'plan_moves_tt_and_names_quic')
+            payload = vless_payload(True)
+            plan = ctx.rpc(dict(version=1, action='vless_plan', id=PANEL_ID, payload=json.dumps(payload)))
+            job = ctx.rpc.run_job(dict(version=1, action='submit', id=secrets.token_hex(16), kind='vless_apply',
+                                       count=len(payload['resources']) + 2, interval=1, payload=json.dumps(payload),
+                                       fingerprint=plan.get('vlessPlan', {}).get('fingerprint')), timeout=900)
+            ctx.check(job['status'] == 'succeeded', 'merged_applied')
+            if job['status'] != 'succeeded':
+                print('vless_apply:', job['status'], lib.codes(job)[-3:], flush=True)
+            ctx.check(active('tunhub-front'), 'front_started')
+            state = _front(ctx)
+            routes = {b['id']: b for b in state.get('backends', [])}
+            tt_port = routes.get(TT_RES_ID, {}).get('port')
+            ctx.check(tt_port and routes[TT_RES_ID]['kind'] == 'tt' and routes[TT_RES_ID]['listening'], 'tt_route')
+            # The front holds 443 on every address (others: variant (a)); no UDP 443 is left.
+            ctx.check(FRONT_A + ':443' in listeners('t') and listeners('u') == [], 'front_holds_443_tcp_only')
+            ctx.check(remote("ss -Hltn 'sport = :%s' | awk '{print $4}'" % tt_port).stdout.decode().split()
+                      == ['127.0.0.1:%s' % tt_port], 'tt_on_loopback')
+            observed = ctx.rpc(dict(version=1, action='tt_state', id=WORKSPACE))['tt']['resources']
+            mine = next((r for r in observed if r['id'] == TT_RES_ID), {})
+            ctx.check(mine.get('confirmed') and mine.get('front') == dict(port=tt_port)
+                      and (mine['spec']['listen'], mine['spec']['port']) == (FRONT_A, 443), 'tt_state_behind_front')
+            ctx.check(passes(FRONT_V1, 'v1-front'), 'vless_through_front')
+            # The device then turns QUIC off in its spec (stage 4): TT's own
+            # job keeps the endpoint behind the front without a restart.
+            again = ctx.rpc(dict(version=1, action='tt_plan', id=WORKSPACE, payload=json.dumps(tt_payload(quic=False))))
+            shown = again.get('tt', {}).get('front', {})
+            ctx.check(shown.get('required') is False and shown.get('moves') == [] and shown.get('quicOff') == [],
+                      'tt_plan_keeps_it_behind')
+            pid = remote('systemctl show -p MainPID --value tunhub-tt@%s' % TT_RES_ID).stdout.decode().strip()
+            _tt_apply(ctx, tt_payload(quic=False), 'tt_again')
+            ctx.check(remote('systemctl show -p MainPID --value tunhub-tt@%s' % TT_RES_ID).stdout.decode().strip() == pid,
+                      'tt_again_not_restarted')
+            ctx.check(passes(TT_RES_ID, 'tt-front', quic=False), 'tt_through_front')
+            # Port 80 -> the ACME port: a token served where certbot listens.
+            state = _front(ctx)
+            acme = state.get('acmePort')
+            ctx.check(state.get('http') and acme and FRONT_A + ':80' in remote(
+                "ss -Hltn 'sport = :80' | awk '{print $4}'").stdout.decode().split(), 'front_holds_port_80')
+            remote('mkdir -p /root/acme/.well-known/acme-challenge && echo token-ok > '
+                   '/root/acme/.well-known/acme-challenge/probe')
+            server = remote('cd /root/acme && (setsid python3 -m http.server %d --bind 127.0.0.1 '
+                            '>/dev/null 2>&1 & echo $!)' % acme).stdout.decode().strip()
+            time.sleep(1)
+            got = remote('curl -s -m 10 http://%s/.well-known/acme-challenge/probe' % FRONT_A, check=False).stdout
+            other = remote("curl -s -m 10 -o /dev/null -w '%%{http_code}' http://%s/" % FRONT_A, check=False).stdout
+            remote('kill %s' % server, check=False)
+            ctx.check(got.strip() == b'token-ok', 'acme_challenge_reaches_acme_port')
+            ctx.check(other.strip() == b'404', 'other_paths_get_the_stub')
+            args = json.loads(python('import sys, json; sys.path.insert(0, %r); import tt_certificates as c; '
+                                     'print(json.dumps([c.acme_port(), c.acme_planned()]))' % ctx.rpc.runner_dir).stdout)
+            ctx.check(args == [acme, acme], 'certbot_goes_through_front')
+    finally:
+        for proc in tunnels:
+            proc.terminate()
+            proc.wait(10)
+        if bridge is not None:
+            bridge.terminate()
+            bridge.wait(10)
+
+
 SCENARIOS = {
     'runner_upgrade': dict(run=runner_upgrade, timeout=900,
                            mutations={'installer_drops_jobs_db': 'upgrade_preserves_old_job'}),
@@ -3355,6 +3479,7 @@ SCENARIOS = {
                             mutations={'no_queued_job': 'install_waits_for_queue'}),
     'tls_front': dict(run=tls_front, timeout=1500, mutations={}),
     'tls_front_vless': dict(run=tls_front_vless, timeout=2400, mutations={}),
+    'tls_front_tt': dict(run=tls_front_tt, timeout=2400, mutations={}),
     # Measurement only (--only xray_cold_start), not part of the default order.
     'xray_cold_start': dict(run=xray_cold_start, timeout=1500, mutations={}),
 }
@@ -3362,4 +3487,4 @@ ORDER = ['runner_upgrade', 'runner_incidents', 'ssh_guard_fresh', 'ssh_guard_swi
          'ssh_guard_removed', 'ssh_guard_ports', 'ssh_guard_interrupt', 'ssh_guard_queue', 'protocols', 'inbound_isolation', 'tt_metrics_upgrade', 'tt_certificate_takeover', 'tt_listen_move', 'reality_target', 'reality_target_lend',
          'vless_hot_clients', 'inbound_readiness', 'tt_component_update', 'tt_update_rollback', 'awg_update_rollback',
          'tt_update_window', 'awg_update_window',
-         'tls_front', 'tls_front_vless', 'upgrade_rollback', 'reboot']
+         'tls_front', 'tls_front_vless', 'tls_front_tt', 'upgrade_rollback', 'reboot']

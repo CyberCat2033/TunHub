@@ -537,6 +537,7 @@ def render(state, root=None):
              '    group haproxy',
              '    stats socket %s mode 600 level admin' % SOCKET,
              '    stats timeout 30s',
+             '    hard-stop-after 30m',
              '',
              'defaults',
              '    mode tcp',

@@ -201,9 +201,13 @@
         "type": "string",
         "pattern": "^[a-f0-9]{32}$"
       }
+    },
+    "front": {
+      "type": "boolean"
     }
   },
   "optional": [
-    "revokedUsers"
+    "revokedUsers",
+    "front"
   ]
 }

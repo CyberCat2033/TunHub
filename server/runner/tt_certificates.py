@@ -265,10 +265,16 @@ def plan(req, store=None):
     # DNS is required BEFORE ACME; imported certificates also verify hostname.
     dns = dns_check(p) if p['mode'] == 'acme' else None
     package = package_plan() if p['mode'] == 'acme' else None
-    if p['mode'] == 'acme' and not available('0.0.0.0', 80):
+    through = acme_planned() if p['mode'] == 'acme' else None
+    if p['mode'] == 'acme' and through is None and not available('0.0.0.0', 80):
         raise TtError('tt_acme_port_busy')
     info = preview_pair(p)
-    return dict(fingerprint=digest(dict(payload=p, before=before, dns=dns, package=package, pair=info)),
+    covered = dict(payload=p, before=before, dns=dns, package=package, pair=info)
+    extra = {}
+    if through is not None:
+        covered['acmePort'] = through
+        extra['acmeFront'] = True  # The challenge goes through the shared front's port 80.
+    return dict(fingerprint=digest(covered), **extra,
         dns=dns, package=package, certificate=info, restart=True, mode=p['mode'])
 
 
@@ -541,11 +547,110 @@ def prune_generations(base, keep):
             shutil.rmtree(str(path), ignore_errors=True)
 
 
+# ------------------------------------------------------------------ ACME through the shared TLS front
+# Where the shared front (front.py) holds port 80, it routes
+# /.well-known/acme-challenge/ to 127.0.0.1:<acmePort>: certbot answers there
+# instead of binding port 80 itself. Without a front nothing changes.
+RENEWAL_ADDRESS = '127.0.0.1'
+
+
+def front_state():
+    import front
+    from panel import PanelError
+    try:
+        return front.load()
+    except (OSError, ValueError, PanelError, front.FrontError):
+        return None  # An unreadable front state: certbot binds port 80 as before.
+
+
+def acme_port(state=None):
+    """The front's ACME port when it serves port 80 now, else None (certbot
+    binds 0.0.0.0:80 itself, as without a front)."""
+    state = front_state() if state is None else state
+    if state and state.get('http') and state.get('acmePort') and state.get('bound', {}).get('http'):
+        return state['acmePort']
+    return None
+
+
+def acme_request(state):
+    """The front's request with port 80 and an ACME port, None when it has
+    them already."""
+    if acme_port(state) is not None:
+        return None
+    import front
+    acme = state['acmePort'] or front.allocate('acme', {route['port'] for _, route in front.backends(state).values()})
+    return dict(http=True, acmePort=acme, groups=state['groups'])
+
+
+def acme_planned():
+    """Read-only, for the plan: the ACME port certbot will use through the
+    front (now, or once the job lets the front hold port 80), None when it
+    binds port 80 itself. A port 80 that a foreign service holds on every
+    address of the front stays a busy port."""
+    state = front_state()
+    if state is None:
+        return None
+    port = acme_port(state)
+    if port is not None:
+        return port
+    import front
+    try:
+        request = front.decode(json.dumps(dict(acme_request(state), enabled=True, observedHash=front.observed(state))))
+        groups = front.desired(request, front.addresses(), front.listeners())
+    except (front.FrontError, OSError, ValueError):
+        return None
+    return request['acmePort'] if any(g['http'] == 'front' for g in groups) else None
+
+
+def acme_ensure(job_id):
+    """Let the front hold port 80 for ACME when it does not yet (a front of
+    an earlier stage, or one asked without it). The front's ACME port, None
+    without a front or when it cannot hold port 80."""
+    state = front_state()
+    if state is None:
+        return None
+    if acme_port(state) is None and acme_planned() is not None:
+        import front_join
+        import tt_front
+        front_join.reconfigure(tt_front.TT, job_id, acme_request)
+    return acme_port()
+
+
+def renewal_route(base, port):
+    """certbot's renewal config of the certificate follows the challenge's
+    route: through the front's ACME port, or back to certbot's own port 80
+    (only the values written here are taken out). Unchanged bytes are not
+    rewritten; a missing config is left to certbot."""
+    path = base / 'acme' / 'renewal' / 'endpoint.conf'
+    if not path.is_file():
+        return
+    text = read(path).decode()
+    keys = ('http01_address', 'http01_port')
+    lines, section, ours = [], None, False
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith('['):
+            section = stripped
+        elif section == '[renewalparams]' and stripped.split('=', 1)[0].strip() in keys:
+            ours = ours or stripped.replace(' ', '') == 'http01_address=' + RENEWAL_ADDRESS
+            continue
+        lines.append(line)
+        if stripped == '[renewalparams]' and port is not None:
+            lines += ['http01_address = %s\n' % RENEWAL_ADDRESS, 'http01_port = %d\n' % port]
+    if port is None and not ours:
+        return  # Values certbot or a person wrote stay.
+    new = ''.join(lines)
+    if new != text:
+        atomic_file(path, new.encode(), os.stat(path).st_mode & 0o777)
+
+
 def issue(p, renew=False):
     dns_check(p)
-    if not available('0.0.0.0', 80):
+    port = acme_port()
+    if port is None and not available('0.0.0.0', 80):
         raise TtError('tt_acme_port_busy')
     base = path_for(p['id'])
+    renewal_route(base, port)
     args = ['/usr/bin/certbot', 'renew' if renew else 'certonly', '--non-interactive',
         '--config-dir', str(base / 'acme'), '--work-dir', str(base / 'work'),
         '--logs-dir', str(base / 'logs'), '--max-log-backups', str(LOG_BACKUPS), '--cert-name', 'endpoint']
@@ -553,6 +658,8 @@ def issue(p, renew=False):
         args += ['--standalone', '--preferred-challenges', 'http', '--agree-tos',
             '-d', p['domain'], '--keep-until-expiring']
         args += ['--email', p['email']] if p['email'] else ['--register-unsafely-without-email']
+    if port is not None:
+        args += ['--http-01-address', RENEWAL_ADDRESS, '--http-01-port', str(port)]
     result = run(args, timeout=600, check=False)
     prune_logs(base / 'logs')
     try:
@@ -634,6 +741,7 @@ class CertificateJob:
                         dns_check(p)
                         package = intent['package']
                         install_certbot(package, self.req['id'])
+                        acme_ensure(self.req['id'])
                         issue(p)
                     elif p['mode'] == 'import':
                         mkdir(base / 'imported')

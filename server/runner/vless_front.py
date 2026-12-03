@@ -1,69 +1,33 @@
-"""VLESS behind the shared TLS front (front.py).
+"""VLESS behind the shared TLS front (front.py, front_join.py).
 
-A resource keeps its own address and port 443 in its spec: that is what
-clients reach (endpoint/externalPort). Behind the front its panel row listens
-on 127.0.0.1:<internal port> instead. The front state (front.json) records
-which resources are behind it: one route per resource id, in the group of its
-address (0.0.0.0/:: for a wildcard one), with the internal port.
-
-A VLESS plan decides the placement (plan): a resource with a route stays
-behind the front; with a front on the server a new resource on 443 goes
-behind it; without one, resources of ours colliding on an address:443 need
-it, and so does every resource of ours that holds a colliding address (a
-"move", like the front's creation only with the device's confirmation).
-The vless_apply job is the transaction: step 0 records the placement and the
-front's snapshot (prepare), the resource steps write the rows, the last step
-restarts Xray once and then applies the front (finish). A failure or a
-cancel puts the rows and the front back as they were (undo), confirmed by
-reading both.
+Behind the front a resource's panel row listens on 127.0.0.1:<internal
+port>; its spec keeps the public address and 443 (front_join describes the
+placement and the job's transaction). The vless_apply job: step 0 records the
+placement and the front's snapshot (prepare), the resource steps write the
+rows, the last step restarts Xray once, moves TrustTunnel holders of a shared
+address and then applies the front (finish). A failure or a cancel puts the
+rows, the moved TT endpoints and the front back as they were (undo),
+confirmed by reading them. For a TT job this module moves VLESS rows that
+hold a shared address (holders/capture/move/unmove).
 """
 import copy
-import ipaddress
 import json
 
 import front
-from panel import PanelError, atomic_file, safe_file
-from vless import (MANAGED_ROOT_KEYS, VlessError, _wild, canonical, digest, locate, normal, owned_rows,
-                   restart, subset)
+import front_join
+from front_join import LOOPBACK, address_of, entry
+from panel import PanelError, safe_file
+import vless
+from vless import MANAGED_ROOT_KEYS, VlessError, canonical, locate, marker, normal, owned_rows, restart, subset
 
-LOOPBACK = '127.0.0.1'
-WILDCARDS = ('0.0.0.0', '::')
+VLESS = front_join.Protocol('vless', VlessError, 'vless_port_busy', 'vless_invalid', 'vless_conflict')
 # Transports a TLS front can carry (TCP); kcp and quic are UDP.
 NETWORKS = ('tcp', 'raw', 'xhttp', 'ws', 'httpupgrade', 'grpc', 'h2', 'http')
 
 
-class errors:
-    """Front failures as job errors: the vless job handles VlessError codes."""
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, kind, error, trace):
-        if isinstance(error, front.FrontError):
-            raise VlessError('vless_invalid' if error.code == 'invalid' else error.code) from None
-        return False
-
-
-def load():
-    with errors():
-        try:
-            return front.load()
-        except (OSError, ValueError, PanelError):
-            raise VlessError('front_failed') from None
-
-
 def placed_now(state=None):
     """{resource id: internal port} of the resources behind the front now."""
-    state = load() if state is None else state
-    return {rid: route['port'] for rid, (_, route) in front.backends(state).items()}
-
-
-def address_of(value):
-    value = _wild(value)
-    try:
-        return str(ipaddress.ip_address(value))
-    except ValueError:
-        return value
+    return front_join.placed_now(VLESS, state)
 
 
 def row_of(rows, p, r):
@@ -102,191 +66,53 @@ def holds(row):
             and address_of(row.get('listen')) != LOOPBACK)
 
 
-def overlap(a, b):
-    if a is None or b is None:
-        return False
-    if a == b or '::' in (a, b):
-        return True
-    if '0.0.0.0' in (a, b):
-        return ':' not in (b if a == '0.0.0.0' else a)  # The IPv4 wildcard covers IPv4 only.
-    return False
-
-
 def entries(p, rows, current):
     result = []
     for r in p['resources']:
         row = row_of(rows, p, r)
-        e = dict(id=r['id'], row=row, deleted=r.get('deleted', False), enabled=r.get('enabled', False), port=r.get('port'))
+        listening = address_of(row.get('listen')) if holds(row) and r['id'] not in current else None
         if 'adoption' in r:
-            e['address'] = current[r['id']][0] if r['id'] in current else (
+            address = current[r['id']][0] if r['id'] in current else (
                 address_of(row.get('listen')) if row is not None else None)
-            e['route'] = route_of_row(row) if row is not None else None
+            route = route_of_row(row) if row is not None else None
         else:
-            e['address'] = address_of(r.get('listen'))
-            e['route'] = (r.get('security'), [r.get('sni')])
-        e['holder'] = holds(row) and r['id'] not in current
-        result.append(e)
+            address, route = address_of(r.get('listen')), (r.get('security'), [r.get('sni')])
+        result.append(entry(r['id'], 'vless', address, r.get('port'), r.get('enabled', False), r.get('deleted', False),
+                            listening, route))
     return result
 
 
 def plan(store, p, rows):
-    """What the front does for VLESS payload ``p``; None when it takes no
-    part (no front and no resource that needs one): the plan is then the
-    plan of a server without the front, byte for byte."""
-    state = load()
-    current = front.backends(state)
-    found = entries(p, rows, current)
-    on443 = [e for e in found if not e['deleted'] and e['port'] == front.TLS_PORT]
-    place = {e['id'] for e in on443 if e['id'] in current}
-    newcomers = [e for e in on443 if e['enabled'] and e['id'] not in current and not e['holder']]
-    holders = [e for e in on443 if e['enabled'] and e['holder']]
-    for e in newcomers:
-        if state is not None or any(o is not e and overlap(e['address'], o['address']) for o in newcomers + holders):
-            place.add(e['id'])
-    grown = True
-    while grown:  # A holder colliding with a placed resource moves too.
-        grown = False
-        for e in holders:
-            if e['id'] not in place and any(overlap(e['address'], o['address']) for o in on443 if o['id'] in place):
-                place.add(e['id'])
-                grown = True
-    if not place and not any(e['id'] in current for e in found):
-        return None
-    chosen = [e for e in found if e['id'] in place]
-    if any(e['route'] is None or e['address'] is None for e in chosen):
-        raise VlessError('vless_port_busy')  # Not a TLS inbound a front can carry.
-    taken = {row.get('port') for row in rows} | {route['port'] for _, route in current.values()}
-    taken |= {e['port'] for e in (state or {}).get('runtime', [])} | {(state or {}).get('acmePort')}
-    ports = {}
-    with errors():
-        for e in sorted(chosen, key=lambda e: e['id']):
-            ports[e['id']] = current[e['id']][1]['port'] if e['id'] in current else front.allocate(e['id'], taken)
-            taken.add(ports[e['id']])
-    ids = {r['id'] for r in p['resources']}
-    groups = [dict(g, routes=[r for r in g['routes'] if r['id'] not in ids]) for g in copy.deepcopy((state or {}).get('groups', []))]
-    for e in chosen:
-        group = next((g for g in groups if g['address'] == e['address']), None)
-        if group is None:
-            group = dict(address=e['address'], default=None, routes=[])
-            groups.append(group)
-        group['routes'].append(dict(id=e['id'], kind=e['route'][0], serverNames=e['route'][1], port=ports[e['id']]))
-    wild = {r['id'] for g in groups if g['address'] in WILDCARDS for r in g['routes']}
-    for g in groups:
-        if g['default'] is not None and g['default'] not in {r['id'] for r in g['routes']} | wild:
-            g['default'] = None
-    groups = [g for g in groups if g['routes']]
-    request = dict(enabled=True, observedHash=front.observed(state), http=(state or {}).get('http', False),
-                   acmePort=(state or {}).get('acmePort', 0), groups=groups)
-    moves = [e for e in holders if e['id'] in place]
-    value = dict(placed=ports, observedHash=front.observed(state), create=state is None,
-                 required=state is None or bool(moves), install=False, new=None,
-                 moves=[dict(id=e['id'], address=address_of(e['row'].get('listen'))) for e in moves],
-                 routes=[dict(id=e['id'], address=e['address'], port=ports[e['id']], serverNames=e['route'][1])
-                         for e in chosen])
-    with errors():
-        decoded = front.decode(json.dumps(request))
-        value['changed'] = state is None or canonical(decoded['groups']) != canonical(state['groups'])
-        if value['changed']:
-            installed = front.version()
-            if installed is not None and installed < front.MINIMUM:
-                raise front.FrontError('front_unsupported')
-            # 443 of a row of ours that stops holding it (moves, is deleted,
-            # changes port or address) is free once Xray restarted.
-            releasing = set()
-            for e in found:
-                stays = (e['enabled'] and not e['deleted'] and e['port'] == front.TLS_PORT and e['id'] not in place
-                         and e['address'] == address_of((e['row'] or {}).get('listen')))
-                if holds(e['row']) and not stays:
-                    releasing.add(address_of(e['row'].get('listen')))
-            groups = front.desired(decoded, front.addresses(), front.listeners(), releasing)
-            value['new'] = front.state_for(decoded, groups)
-            value['install'] = installed is None
-    return value
+    """What the front does for VLESS payload ``p`` (front_join.plan); None
+    when it takes no part."""
+    import tt_front
+    current = front.backends(front_join.load(VLESS))
+    return front_join.plan(VLESS, entries(p, rows, current), lambda: tt_front.holders(store),
+                           {row.get('port') for row in rows}, {r['id'] for r in p['resources']})
 
 
-def digested(value):
-    """The part of a plan the fingerprint covers (not whether the package is
-    still to be installed: step 0 installs it before a repeat)."""
-    return {k: v for k, v in value.items() if k != 'install'}
-
-
-def public(value):
-    """What the device reads in vlessPlan.front."""
-    return {k: value[k] for k in ('required', 'create', 'install', 'moves', 'routes')}
+digested, public, transactional = front_join.digested, front_join.public, front_join.transactional
 
 
 # ------------------------------------------------------------------ the vless_apply job
 
 
-def path(store, job_id):
-    return store.directory / ('vless-front-' + job_id + '.json')
-
-
 def read(store, job_id):
-    target = path(store, job_id)
-    if not target.exists():
-        return None
-    safe_file(target, 16777216)
-    return json.loads(target.read_text())
-
-
-def write(store, job_id, value):
-    atomic_file(path(store, job_id), canonical(value).encode())
-
-
-def transactional(value):
-    """Jobs whose failure puts rows and front back: the front changes or a
-    resource moves behind it."""
-    return bool(value) and bool(value.get('changed') or value.get('moves'))
+    return front_join.read(store, VLESS, job_id)
 
 
 def prepare(store, job_id, value, p):
-    """Step 0: the placement and the front's snapshot, once; the haproxy
-    package before any row changes."""
-    if value['required'] and p.get('front') is not True:
-        raise VlessError('vless_port_busy')  # The device did not confirm the shared port.
-    if read(store, job_id) is None:
-        record = dict(value, requestHash=digest(p))
-        if value['changed']:
-            with errors(), front.lock():
-                record['snapshot'] = front.snapshot()
-        write(store, job_id, record)
-    record = read(store, job_id)
-    if record['requestHash'] != digest(p):
-        raise VlessError('vless_conflict')
-    if record['changed']:
-        with errors():
-            front.install(job_id)
-            installed = front.version()
-            if installed is None or installed < front.MINIMUM:
-                raise front.FrontError('front_unsupported')
+    front_join.prepare(store, VLESS, job_id, value, p)
 
 
 def placed(store, job_id):
-    record = read(store, job_id)
-    if record is not None and record.get('rolledBack'):
-        raise VlessError('vless_conflict')  # Undone: a resume would skip undone steps.
-    return record['placed'] if record else {}
+    return front_join.placed(store, VLESS, job_id)
 
 
 def finish(store, job_id):
-    """The last step, after the one Xray restart: the front serves the new
-    routes, confirmed by reading it. Whether the front changed."""
-    record = read(store, job_id)
-    if not record or not record['changed']:
-        return False
-    with errors(), front.lock():
-        if not record.get('touched'):
-            record['touched'] = True
-            write(store, job_id, record)
-
-        def unit_changed():
-            record['unitChanged'] = True
-            write(store, job_id, record)
-        front.install_state(record['new'], job_id, unit_changed)
-        front.start_or_reload(bool(record.get('unitChanged')))
-        front.confirm()
-    return True
+    """The last step, after the one Xray restart: TT holders move, then the
+    front serves the new routes. Whether the front changed."""
+    return front_join.finish(store, VLESS, job_id)
 
 
 def restorable(before, now):
@@ -301,8 +127,8 @@ def undo(store, job_id, p, api):
     applies); else 'failed', or 'partially_applied' when a deletion cannot be
     undone (a re-added inbound would get another id). Raises when the
     restored state cannot be confirmed."""
-    record = read(store, job_id)
-    if not transactional(record):
+    record = front_join.undo_front(store, VLESS, job_id)
+    if record is None:
         return None
     if record.get('rolledBack'):
         return record['status']
@@ -310,10 +136,6 @@ def undo(store, job_id, p, api):
     safe_file(backup, 16777216)
     saved = json.loads(backup.read_text())
     before_rows = saved.get('rows', [])
-    with errors():
-        if record.get('touched'):
-            with front.lock():
-                front.restore(record['snapshot'])
     from panel_clients import converge
     lost, wanted = False, {}
     rows = api.call('/panel/api/inbounds/list')
@@ -344,16 +166,12 @@ def undo(store, job_id, p, api):
             if isinstance(value, dict) and value.get('workspaceId') == workspace:
                 store.db.execute('INSERT OR REPLACE INTO vless_resources VALUES (?,?)', (rid, canonical(value)))
     record.update(rolledBack=True, status='partially_applied' if lost else 'failed')
-    write(store, job_id, record)
+    front_join.write(store, VLESS, job_id, record)
     return record['status']
 
 
 def rolled_back(directory, job_id):
-    try:
-        target = directory / ('vless-front-' + job_id + '.json')
-        return target.exists() and bool(json.loads(target.read_text()).get('rolledBack'))
-    except (OSError, ValueError):
-        return True
+    return front_join.rolled_back(directory, VLESS, job_id)
 
 
 # ------------------------------------------------------------------ external views
@@ -417,24 +235,88 @@ def drop_routes(job_id, ports):
     """After inbounds were removed: the front no longer routes to their
     ports. The front itself stays (its last backend does not remove it). A
     failure restores the front's snapshot and raises."""
-    if not ports:
-        return False
-    with errors(), front.lock():
-        state = front.load()
-        gone = {rid for rid, (_, route) in front.backends(state).items() if route['port'] in ports}
-        if not gone:
-            return False
-        groups = [dict(g, routes=[r for r in g['routes'] if r['id'] not in gone],
-                       default=None if g['default'] in gone else g['default']) for g in state['groups']]
-        request = front.decode(json.dumps(dict(enabled=True, observedHash=front.observed(state), http=state['http'],
-                                               acmePort=state['acmePort'], groups=[g for g in groups if g['routes']])))
-        new = front.state_for(request, front.desired(request, front.addresses(), front.listeners()))
-        old = front.snapshot()
+    return front_join.drop_routes(VLESS, job_id, ports=ports)
+
+
+# ------------------------------------------------------------------ rows moved by a TT job
+
+
+def holders(store):
+    """VLESS rows of ours that hold an address:443 directly, as entries of a
+    TT plan. A panel that cannot be read lists none: its 443 stays a busy
+    port, as without the front."""
+    saved = {rid: v for rid, v in owned_rows(store).items() if not v.get('deleted') and v.get('panelId')}
+    names = {marker(v['workspaceId'], rid): rid for rid, v in saved.items() if not v.get('adopted')}
+    adopted = resource_ids(store)
+    result = []
+    for panel_id in sorted({v['panelId'] for v in saved.values()}):
         try:
-            front.install_state(new, job_id)
-            front.start_or_reload(False)
-            front.confirm()
-        except front.FrontError:
-            front.restore(old)
-            raise
-    return True
+            rows = vless.panel_for(store, panel_id).call('/panel/api/inbounds/list')
+        except (VlessError, PanelError, OSError, ValueError):
+            continue
+        for row in rows if isinstance(rows, list) else []:
+            rid = names.get(row.get('remark')) or adopted.get(str(row.get('id')))
+            if rid is None or saved.get(rid, {}).get('panelId') != panel_id or not holds(row):
+                continue
+            address = address_of(row.get('listen'))
+            result.append(entry(rid, 'vless', address, front.TLS_PORT, listening=address, route=route_of_row(row),
+                                locator=dict(panelId=panel_id)))
+    return result
+
+
+def _rows(store, items):
+    """(api, {resource id: its row now}) of one panel's items."""
+    api = vless.panel_for(store, items[0]['panelId'])
+    rows = api.call('/panel/api/inbounds/list')
+    if not isinstance(rows, list):
+        raise VlessError('vless_api_failed')
+    saved = owned_rows(store)
+    adopted = {rid: source for source, rid in resource_ids(store).items()}
+    found = {}
+    for item in items:
+        rid, record = item['id'], saved.get(item['id'], {})
+        if rid in adopted:
+            found[rid] = next((row for row in rows if str(row.get('id')) == adopted[rid]), None)
+        else:
+            found[rid] = locate(rows, record.get('workspaceId', ''), rid)
+    return api, found
+
+
+def capture(store, items):
+    """The rows as they are before a move, for undo."""
+    result = {}
+    for panel_id in sorted({i['panelId'] for i in items}):
+        _, found = _rows(store, [i for i in items if i['panelId'] == panel_id])
+        result.update({rid: row for rid, row in found.items() if row is not None})
+    return result
+
+
+def _converge(store, items, wanted):
+    """Rows to ``wanted(item, row)`` with one Xray restart per panel,
+    confirmed by reading them back."""
+    from panel_clients import converge
+    for panel_id in sorted({i['panelId'] for i in items}):
+        group = [i for i in items if i['panelId'] == panel_id]
+        api, found = _rows(store, group)
+        for item in group:
+            row = found[item['id']]
+            if row is None:
+                raise VlessError('vless_conflict')
+            target = wanted(item, row)
+            if not subset(normal(target), normal(row)):
+                converge(api, row['id'], target, before=row)
+        restart(api)  # Also on a repeat: Xray rebinds what the panel holds.
+        _, found = _rows(store, group)
+        if any(found[i['id']] is None or not subset(normal(wanted(i, found[i['id']])), normal(found[i['id']]))
+               for i in group):
+            raise VlessError('vless_api_failed')
+
+
+def move(store, items):
+    """Rows of a TT job's plan to 127.0.0.1:<internal port>."""
+    _converge(store, items, lambda item, row: dict(row, listen=LOOPBACK, port=item['port']))
+
+
+def unmove(store, items, before):
+    """The moved rows back as captured."""
+    _converge(store, items, lambda item, row: restorable(before[item['id']], row))

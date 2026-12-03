@@ -112,7 +112,7 @@ class PlacementTests(FrontVlessCase):
         unconfirmed = self.payload(w, v1, confirm=False)
         shown = self.preview(unconfirmed)['front']
         self.assertTrue(shown['required'] and shown['create'] and not shown['install'])
-        self.assertEqual(shown['moves'], [dict(id=W, address='0.0.0.0')])
+        self.assertEqual(shown['moves'], [dict(id=W, protocol='vless', address='0.0.0.0')])
         job = self.finish(self.submit(unconfirmed, 2))
         self.assertEqual(job['status'], 'failed')
         self.assertIn('vless_port_busy', [e['code'] for e in job['events']])
@@ -249,7 +249,7 @@ class PlacementTests(FrontVlessCase):
         with patch('vless.command', return_value=b'x' * 44):
             self.apply(self.payload(r), 1)
             p = self.payload(r, resource(V1, A, 'v1.example'), confirm=True)
-            self.assertEqual(self.preview(p)['front']['moves'], [dict(id='e' * 32, address='0.0.0.0')])
+            self.assertEqual(self.preview(p)['front']['moves'], [dict(id='e' * 32, protocol='vless', address='0.0.0.0')])
             self.apply(p, 2)
         row = next(x for x in self.api.rows if x['id'] == 50)
         self.assertEqual(row['listen'], '127.0.0.1')
