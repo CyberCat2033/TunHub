@@ -337,6 +337,14 @@ final class FrontJoinPlan {
 
   /// TrustTunnel endpoints whose QUIC goes off: not carried by the front.
   final List<String> quicOff;
+
+  /// What the person agrees to: creating the front and the resources that
+  /// move behind it. Another plan with a different key needs a new consent.
+  String get consentKey => [
+    if (create) 'create',
+    ...[for (final m in moves) '${m.protocol}:${m.id}@${m.address}']..sort(),
+    ...[for (final id in quicOff) 'quic:$id']..sort(),
+  ].join('|');
 }
 
 /// A TLS resource of the app that listens on 443 directly, from the device's

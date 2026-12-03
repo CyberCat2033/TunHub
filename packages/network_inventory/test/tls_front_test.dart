@@ -193,6 +193,29 @@ void main() {
     expect(plan.moves.single.protocol, 'tt');
     expect(plan.routes.single.port, 20010);
     expect(plan.quicOff, [_tt]);
+    final reordered = FrontJoinPlan.tryParse({
+      'required': true,
+      'moves': [
+        {'id': 'b', 'address': '203.0.113.5', 'protocol': 'vless'},
+        {'id': 'a', 'address': '203.0.113.5', 'protocol': 'tt'},
+      ],
+    })!;
+    final other = FrontJoinPlan.tryParse({
+      'required': true,
+      'moves': [
+        {'id': 'a', 'address': '203.0.113.5', 'protocol': 'tt'},
+        {'id': 'b', 'address': '203.0.113.5', 'protocol': 'vless'},
+      ],
+    })!;
+    final more = FrontJoinPlan.tryParse({
+      'required': true,
+      'create': true,
+      'moves': [
+        {'id': 'a', 'address': '203.0.113.5', 'protocol': 'tt'},
+      ],
+    })!;
+    expect(reordered.consentKey, other.consentKey);
+    expect(more.consentKey, isNot(other.consentKey));
     expect(FrontJoinPlan.tryParse(null), isNull);
     expect(FrontJoinPlan.tryParse({'moves': <Object?>[]}), isNull);
   });

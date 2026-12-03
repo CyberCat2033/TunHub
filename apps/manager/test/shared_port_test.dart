@@ -356,16 +356,57 @@ void main() {
       final endpoint = c.workspace.ttEndpoints.single;
       expect(endpoint.spec['quic'], isFalse);
       await tester.runAsync(() => c.reconcile());
+      // The moved endpoint needs no consent of its own: it is behind the
+      // front already.
       expect(
         ttRemote.planned.any(
-          (p) =>
-              p['front'] == true &&
-              ((p['resources'] as List).single as Map)['quic'] == false,
+          (p) => ((p['resources'] as List).single as Map)['quic'] == false,
         ),
         isTrue,
       );
     },
   );
+
+  testWidgets('a plan that moves more than agreed asks again', (tester) async {
+    final store = fixtures.MemoryVpn();
+    final vless = _FrontRemote(store)
+      ..movesWithConsent = [
+        {'id': _ttId, 'address': '203.0.113.10', 'protocol': 'tt'},
+        {'id': 'b' * 32, 'address': '203.0.113.10', 'protocol': 'vless'},
+      ];
+    final c = fixtures.controller(store, {
+      'one': vless,
+      ttTarget('one'): _TtPlans(store),
+    });
+    addTearDown(c.dispose);
+    await tester.pump(Duration.zero); // The controller's zero-delay timer.
+    await tester.runAsync(() async {
+      await c.load();
+      await c.saveUser(
+        VpnUser(id: fixtures.alice, login: 'alice', name: 'Alice'),
+      );
+      await c.saveInbound(
+        VlessInbound(
+          serverId: 'one',
+          spec: {
+            ...fixtures.inbound('one', _vlessId).spec,
+            'listen': '203.0.113.10',
+          },
+        ),
+      );
+      await c.prepareAndApply(serverIds: {'one'});
+    });
+    expect(c.error, 'front_confirm');
+    final asked = c.frontQuestions['one']!;
+    c.confirmFront('one');
+    await tester.runAsync(() => c.prepareAndApply(serverIds: {'one'}));
+    // The new plan moves one more inbound: nothing is sent without a new
+    // answer.
+    expect(c.error, 'front_confirm');
+    expect(c.frontQuestions['one']!.consentKey, isNot(asked.consentKey));
+    expect(vless.flags, [false, true]);
+    expect(vless.submitted, isEmpty);
+  });
 
   group('shared port card', () {
     for (final (width, scale) in cases) {
@@ -490,6 +531,10 @@ class _FrontRemote extends fixtures.Remote {
   _FrontRemote(super.store);
   final flags = <Object?>[];
   final submitted = <Map<String, dynamic>>[];
+
+  /// Moves the runner plans once the payload carries `front: true` (the
+  /// server changed meanwhile); null: the same as without it.
+  List<Map<String, Object?>>? movesWithConsent;
   @override
   Future<RunnerResponse> request(
     RunnerRequest request,
@@ -510,9 +555,11 @@ class _FrontRemote extends fixtures.Remote {
               'required': true,
               'create': true,
               'install': false,
-              'moves': [
-                {'id': _ttId, 'address': '203.0.113.10', 'protocol': 'tt'},
-              ],
+              'moves':
+                  (payload['front'] == true ? movesWithConsent : null) ??
+                  [
+                    {'id': _ttId, 'address': '203.0.113.10', 'protocol': 'tt'},
+                  ],
               'routes': <Object?>[],
               'quicOff': [_ttId],
             },

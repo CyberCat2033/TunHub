@@ -1213,20 +1213,21 @@ class VpnController extends ChangeNotifier {
         ),
   ];
 
-  /// Servers ([vpnServerId]) whose person agreed in this session that their
-  /// VLESS and TrustTunnel jobs may create the shared TLS front or move a
-  /// resource behind it (`front: true` in the payload).
-  final _frontConsent = <String>{};
+  /// Targets whose person agreed to one shared-port plan: its
+  /// [FrontJoinPlan.consentKey] (the front created, the resources moved).
+  /// The target's plans carry `front: true`; a plan that creates or moves
+  /// anything else asks again, so nothing moves without its own consent.
+  final _frontConsent = <String, String>{};
 
   /// The shared-port plan a target waits on the person for (its prepare
   /// stopped with `front_confirm`).
   final frontQuestions = <String, FrontJoinPlan>{};
 
-  /// The person agreed to share port 443 on the server of [target]: its
-  /// next plans carry `front: true`.
+  /// The person agreed to the shared-port plan [target] waits on: its next
+  /// plans carry `front: true` while they create and move just that.
   void confirmFront(String target) {
-    _frontConsent.add(vpnServerId(target));
-    frontQuestions.remove(target);
+    final plan = frontQuestions.remove(target);
+    if (plan != null) _frontConsent[target] = plan.consentKey;
     _prepareErrors.remove(target);
     if (error == 'front_confirm') error = null;
   }
@@ -1336,7 +1337,14 @@ class VpnController extends ChangeNotifier {
     Map<String, Object?> payload,
   ) => isAwgTarget(target)
       ? payload
-      : {...payload, 'front': _frontConsent.contains(vpnServerId(target))};
+      : {...payload, 'front': _frontConsent.containsKey(target)};
+
+  /// Whether [front] (a plan's `front`) may run: it needs no consent, or
+  /// the person agreed to exactly what it creates and moves.
+  bool _frontAgreed(String target, FrontJoinPlan? front) =>
+      front == null ||
+      !front.required ||
+      _frontConsent[target] == front.consentKey;
   RunnerRequest _planRequest(
     String target,
     String panel,
@@ -2078,10 +2086,8 @@ class VpnController extends ChangeNotifier {
         // Sharing 443 through the front moves what serves clients now: only
         // with the person's consent, never in a background pass.
         final front = FrontJoinPlan.tryParse(_preview(response, id)!['front']);
-        if (front != null &&
-            front.required &&
-            !_frontConsent.contains(vpnServerId(id))) {
-          frontQuestions[id] = front;
+        if (!_frontAgreed(id, front)) {
+          frontQuestions[id] = front!;
           throw const FormatException('front_confirm');
         }
         frontQuestions.remove(id);
@@ -2517,6 +2523,14 @@ class VpnController extends ChangeNotifier {
           _planRequest(id, connection.panelId, payload),
           token,
         );
+        // A plan that now creates or moves more than the person agreed to
+        // waits for a new save and its own question.
+        if (!_frontAgreed(
+          id,
+          FrontJoinPlan.tryParse(_preview(preview, id)?['front']),
+        )) {
+          return false;
+        }
         final request = _applyRequest(
           id,
           operation(id)?.operationId ?? newVpnId(),
