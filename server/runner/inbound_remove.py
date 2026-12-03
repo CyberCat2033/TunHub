@@ -74,7 +74,8 @@ class InboundRemove:
                     row = rows.get(entry['inboundId'])
                     check(row, entry)
                     clients[str(entry['inboundId'])] = capture(row, listed)
-                atomic_file(self.backup, canonical(dict(payload=p, clients=clients)).encode())
+                removed = [rows[e['inboundId']] for e in p['removals']]
+                atomic_file(self.backup, canonical(dict(payload=p, clients=clients, rows=removed)).encode())
         else:
             safe_file(self.backup, 16777216)
             backup = json.loads(self.backup.read_text())
@@ -103,6 +104,11 @@ class InboundRemove:
                 ids = {r['id'] for r in api.call('/panel/api/inbounds/list')}
                 if any(e['inboundId'] in ids for e in p['removals']):
                     raise VlessError('vless_conflict')
+                # Removed inbounds behind the shared TLS front lose their routes.
+                import vless_front
+                ports = {row['port'] for row in backup.get('rows', [])
+                         if vless_front.backend_route(row) is not None} if not legacy else set()
+                vless_front.drop_routes(self.req['id'], ports)
         with self.store.db:
             code = ('vless_preparing', 'vless_applying', 'vless_checking')[checkpoint]
             self.store.checkpoint(self.req['id'], checkpoint + 1, code, 3)

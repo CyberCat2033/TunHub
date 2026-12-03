@@ -44,6 +44,7 @@ helpers under the front lock):
 """
 import contextlib
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -55,7 +56,7 @@ import stat
 import subprocess
 import time
 
-from panel import atomic_file, safe_file
+from panel import PanelError, atomic_file, safe_file
 from sysutil import open_lock, port_available, run as sysutil_run
 from vless import canonical, digest
 
@@ -82,6 +83,10 @@ MAX_ROUTES = 64
 MAX_NAMES = 32
 SLOTS = 4  # Runtime route backends (tunhub_p0..3).
 RUNTIME_TTL = 180
+# Internal loopback ports of resources behind the front: random like the probe
+# range (connectivity_probe.TARGET_PORTS) but below the kernel's ephemeral
+# range, so no outgoing connection holds one when a backend (re)binds it.
+FRONT_PORTS = (20000, 32768)
 LOCK_WAIT = 30
 SETTLE = 15  # Seconds a reload or start has to show the new listeners and maps.
 CLOSE, STUB_BACKEND, ACME_BACKEND = 'tunhub_close', 'tunhub_stub', 'tunhub_acme'
@@ -327,17 +332,30 @@ def listeners():
     return result
 
 
-def port_status(address, port, held):
-    """'front' when the front listens there, 'free' when it can bind now,
-    else 'busy' with the holder ('haproxy', 'nginx', 'other')."""
-    exact = [e['program'] for e in held if e['port'] == port and e['address'] == address]
+def _released(address, releasing):
+    """A listener our own transaction removes (an Xray inbound that moves
+    behind the front, is deleted or changes its port)."""
+    wild = ('0.0.0.0', '::')
+    return address in releasing or address in wild and any(a in wild for a in releasing)
+
+
+def port_status(address, port, held, releasing=()):
+    """'front' when the front listens there, 'free' when it can bind now or
+    only a listener in ``releasing`` holds it, else 'busy' with the holder
+    ('haproxy', 'nginx', 'other')."""
+    wild = ('0.0.0.0', '::') if family(address) == 4 else ('::',)
+    mine = [e for e in held if e['port'] == port and (e['address'] == address or e['address'] in wild)]
+    freed = [e for e in mine if e['program'] != 'front' and _released(e['address'], releasing)]
+    mine = [e for e in mine if e not in freed]
+    exact = [e['program'] for e in mine if e['address'] == address]
     if exact and all(p == 'front' for p in exact):
         return 'front', None
     if not exact and port_available(address, port):
         return 'free', None
-    wild = ('0.0.0.0', '::') if family(address) == 4 else ('::',)
-    holders = [p for p in exact if p != 'front'] + [e['program'] for e in held if e['port'] == port
-                                                    and e['address'] in wild and e['program'] != 'front']
+    holders = [p for p in exact if p != 'front'] + [e['program'] for e in mine
+                                                    if e['address'] != address and e['program'] != 'front']
+    if freed and not holders:
+        return 'free', None
     return 'busy', (holders[0] if holders else 'other')
 
 
@@ -382,10 +400,11 @@ def default_route(routes, chosen):
     return None
 
 
-def desired(p, found, held):
+def desired(p, found, held, releasing=()):
     """The groups the front will serve. Every public address gets a group;
     one without routes is variant (a). An address held by a foreign
-    listener is left to it and marked busy."""
+    listener is left to it and marked busy; ``releasing`` names addresses
+    whose 443 listener our own transaction removes before the front binds."""
     concrete = {g['address'] for g in p['groups'] if g['address'] not in ('0.0.0.0', '::')}
     missing = concrete - set(found)
     if missing:
@@ -393,7 +412,7 @@ def desired(p, found, held):
     result = []
     for address in sorted(found, key=_sort_key):
         routes, chosen = effective(p['groups'], address)
-        tls, program = port_status(address, TLS_PORT, held)
+        tls, program = port_status(address, TLS_PORT, held, releasing)
         if tls == 'busy':
             if address in concrete and routes:
                 raise FrontError('front_port_busy')
@@ -434,6 +453,46 @@ def served(state):
         result.append(dict(address=address, routes=routes, default=default['id'] if default else None,
                            defaultKind=default['kind'] if default else 'close'))
     return result
+
+
+def backends(state):
+    """{resource id: (group address, route)} of every resource behind the front."""
+    result = {}
+    for group in (state or {}).get('groups', []):
+        for route in group['routes']:
+            result.setdefault(route['id'], (group['address'], route))
+    return result
+
+
+def allocate(rid, taken):
+    """A free internal port for resource ``rid``: the same on every call for
+    the same system (the plan's fingerprint covers it), none of ``taken``."""
+    low, high = FRONT_PORTS
+    start = int(hashlib.sha256(rid.encode()).hexdigest()[:8], 16) % (high - low)
+    for step in range(512):
+        port = low + (start + step) % (high - low)
+        if port not in taken and port_available('127.0.0.1', port):
+            return port
+    raise FrontError('front_port_busy')
+
+
+def endpoint(port, state=None):
+    """Where a client reaches the backend 127.0.0.1:``port`` through the
+    front: (public address, 443), None when it is no backend or the front
+    holds no address of its group."""
+    try:
+        state = load() if state is None else state
+    except (OSError, ValueError, FrontError, PanelError):
+        return None
+    for address, route in backends(state).values():
+        if route['port'] != port:
+            continue
+        bound = state['bound']['tls']
+        if address not in ('0.0.0.0', '::'):
+            return (address, TLS_PORT) if address in bound else None
+        usable = [a for a in bound if address == '::' or family(a) == 4]
+        return (usable[0], TLS_PORT) if usable else None
+    return None
 
 
 # ------------------------------------------------------------------ configuration
@@ -736,6 +795,28 @@ def observe(state):
     return problems
 
 
+def install_state(new, job_id, unit_changed=None):
+    """Write the files of ``new`` after haproxy -c on a staging copy, keeping
+    the live runtime routes of addresses it still serves. ``unit_changed`` is
+    called at once when the unit file changed (a restart, not a reload)."""
+    state = dict(new)
+    old = load()
+    state['runtime'] = [e for e in (old or {}).get('runtime', [])
+                        if e['address'] in state['bound']['tls'] and e['expires'] > time.time()]
+    validate(state, job_id)
+    if write_files(render(state)) and unit_changed is not None:
+        unit_changed()
+    check_config(CONFIG)
+    save(state)
+
+
+def confirm():
+    """The front serves exactly its saved state, read from the system."""
+    state = load()
+    if state is None or not settle(lambda: not observe(state)):
+        raise FrontError('front_service_failed')
+
+
 def settle(check, timeout=None):
     deadline = time.monotonic() + (SETTLE if timeout is None else timeout)
     while True:
@@ -807,10 +888,15 @@ def public(store=None):
                 pass
         groups.append(entry)
     drift = bool(state) and (not active or bool(observe(state)))
+    # Whether something listens on each backend port (a disabled inbound or
+    # one moved by hand in 3x-ui does not).
+    listening = [dict(id=rid, address=address, port=route['port'], kind=route['kind'],
+                      listening=not port_available('127.0.0.1', route['port']))
+                 for rid, (address, route) in sorted(backends(state).items())]
     return dict(installed=current is not None, version='%d.%d' % current if current else None,
                 enabled=state is not None, active=active, observedHash=observed(state),
                 http=state['http'] if state else False, acmePort=state['acmePort'] if state else 0,
-                groups=groups, runtime=list(state.get('runtime', [])) if state else [], drift=drift,
+                groups=groups, backends=listening, runtime=list(state.get('runtime', [])) if state else [], drift=drift,
                 foreign=[e for e in held if e['program'] != 'front'])
 
 
@@ -955,27 +1041,18 @@ class FrontApply:
                     remove_files()
             elif checkpoint == 4:
                 if value['enabled']:
-                    state = load()
-                    if state is None or not settle(lambda: not observe(state)):
-                        raise FrontError('front_service_failed')
+                    confirm()
                 elif not settle(absent):
                     raise FrontError('front_service_failed')
         with self.store.db:
             self.store.checkpoint(self.req['id'], checkpoint + 1, EVENTS[checkpoint], COUNT)
 
     def configure(self, value):
-        state = dict(value['new'])
-        old = load()
-        # Live temporary routes of addresses the front keeps serving stay.
-        state['runtime'] = [e for e in (old or {}).get('runtime', [])
-                            if e['address'] in state['bound']['tls'] and e['expires'] > time.time()]
-        validate(state, self.req['id'])
-        changed = write_files(render(state))
-        if changed and not value.get('unitChanged'):
-            value['unitChanged'] = True
-            atomic_file(self.path, canonical(value).encode())
-        check_config(CONFIG)
-        save(state)
+        def unit_changed():
+            if not value.get('unitChanged'):
+                value['unitChanged'] = True
+                atomic_file(self.path, canonical(value).encode())
+        install_state(value['new'], self.req['id'], unit_changed)
 
     def rollback(self):
         if not self.path.exists():

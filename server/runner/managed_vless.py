@@ -121,7 +121,7 @@ def proxy_fields(row):
     return proxy, flow
 
 
-def build(store, p, r, old, current, preview=False):
+def build(store, p, r, old, current, preview=False, placed=None):
     row = current['row']
     if row is None:
         if not old or not r['deleted']:
@@ -129,6 +129,7 @@ def build(store, p, r, old, current, preview=False):
         return intent(old, current, None, [], old['proxy'])
     if row.get('remark', '').startswith('TunHub:'):
         raise VlessError('vpn_adoption_conflict')
+    placed = placed or {}
     if not old and (r['port'] != row['port'] or r['enabled'] != row['enable']):
         raise VlessError('vpn_adoption_conflict')
     stream = object_field(row.get('streamSettings') or '{}')
@@ -152,6 +153,9 @@ def build(store, p, r, old, current, preview=False):
     desired = copy.deepcopy(row)
     desired['settings'] = canonical({**settings, 'clients': foreign + additions})
     desired['enable'] = r['enabled']
+    if r['id'] in placed:
+        # Behind the shared TLS front: the row listens on its internal port.
+        desired.update(listen='127.0.0.1', port=placed[r['id']])
     if r['deleted']:
         desired = None
     elif preview:

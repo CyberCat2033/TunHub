@@ -3122,6 +3122,184 @@ def tls_front(ctx, vm, mutation=None):
             bridge.wait(10)
 
 
+FRONT_W, FRONT_V1, FRONT_V2, FRONT_V3, FRONT_V4 = ('7' * 31 + '1', '7' * 31 + '2', '7' * 31 + '3',
+                                                   '7' * 31 + '4', '7' * 31 + '5')
+
+
+def _ssh_tunnel(address, local=None):
+    """Host 127.0.0.1:<local> -> guest address:443 (the front or Xray there)."""
+    local = local or lib._free_port()
+    proc = subprocess.Popen(lib.ssh_command()[:-1] + ['-N', '-o', 'ExitOnForwardFailure=yes', '-L',
+                            '127.0.0.1:%d:%s:443' % (local, address), lib.ssh_command()[-1]],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(50):
+        try:
+            with socket.create_connection(('127.0.0.1', local), timeout=.2):
+                break
+        except OSError:
+            time.sleep(.1)
+    return proc, local
+
+
+def _front_row(version, rid):
+    out = python(f"""import sys, json
+from pathlib import Path
+sys.path.insert(0, '/usr/local/lib/tunhub-runner/{version}')
+from runner import Store
+import vless
+store = Store(Path('/var/lib/tunhub-runner'))
+row = vless.locate(vless.panel_for(store, {PANEL_ID!r}).call('/panel/api/inbounds/list'), {WORKSPACE!r}, {rid!r})
+print(json.dumps(row and dict(id=row['id'], listen=row['listen'], port=row['port'])))
+store.close()
+""").stdout
+    return json.loads(out)
+
+
+def tls_front_vless(ctx, vm, mutation=None):
+    """Stage 2 of the shared TLS front: VLESS behind it. A REALITY inbound on
+    0.0.0.0:443 serves directly; a second one on address A:443 needs the
+    device's confirmation and moves both behind a new front (the wildcard one
+    on every address). Then a third on A with another SNI and a fourth on B
+    with the SNI of the second go behind it without a question; Mihomo passes
+    through each, the wildcard one through A and B. An SNI clash is refused,
+    discovery and the upgrade probe see address:443, a deletion drops its
+    route, a port changed in 3x-ui by hand is reported, not corrected."""
+    disk = _ensure_protocols_disk(ctx, vm)
+    meta = _load_meta()
+    vm.start(lib.new_overlay('tls-front-vless', disk))
+    version = ctx.bundle['version']
+    bridge, tunnels = None, []
+    try:
+        bridge = _guest_proxy(ctx)
+        # The protocols disk points apt at the offline fail2ban repository
+        # only; HAProxy comes from the Ubuntu archive through the proxy.
+        remote('for f in /etc/apt/sources.disabled/*.sources; do [ -e "$f" ] && mv "$f" /etc/apt/sources.list.d/; done; '
+               '[ -e /etc/apt/sources.disabled/sources.list ] && mv /etc/apt/sources.disabled/sources.list /etc/apt/; true')
+        device = remote("ip -o -4 route show default | awk '{print $5; exit}'").stdout.decode().strip()
+        remote('ip addr add %s/32 dev %s && ip addr add %s/32 dev %s' % (FRONT_A, device, FRONT_B, device))
+        remote("grep -q ' vless.test$' /etc/hosts || echo '10.0.2.2 vless.test' >> /etc/hosts")
+        via = {}
+        for address in (FRONT_A, FRONT_B):
+            proc, via[address] = _ssh_tunnel(address)
+            tunnels.append(proc)
+        raw = next(s for s in meta['vless_specs'] if s['id'] == VLESS_RAW_ID)
+
+        def spec(rid, listen, sni, through):
+            return dict(raw, id=rid, name='Front ' + rid[-1], listen=listen, port=443, endpoint='127.0.0.1',
+                        externalPort=via[through], sni=sni, target=raw['target'])
+
+        def submit(resources, label, front=None):
+            payload = dict(version=1, workspaceId=WORKSPACE, panelId=PANEL_ID, users=VLESS_USERS,
+                           resources=meta['vless_specs'] + resources)
+            if front is not None:
+                payload['front'] = front
+            plan = ctx.rpc(dict(version=1, action='vless_plan', id=PANEL_ID, payload=json.dumps(payload)))
+            ctx.check(plan.get('code') == 'ok', label + '_planned')
+            if plan.get('code') != 'ok':
+                print('vless_plan:', plan.get('code'), flush=True)
+                return plan, None
+            job = ctx.rpc.run_job(dict(version=1, action='submit', id=secrets.token_hex(16), kind='vless_apply',
+                                       count=len(payload['resources']) + 2, interval=1, payload=json.dumps(payload),
+                                       fingerprint=plan['vlessPlan']['fingerprint']), timeout=900)
+            ctx.check(job['status'] == 'succeeded', label + '_applied')
+            if job['status'] != 'succeeded':
+                print('vless_apply:', job['status'], lib.codes(job)[-3:], flush=True)
+            return plan, job
+
+        def passes(resources, rid, label, through=None):
+            if through:
+                # The profile stays as confirmed (its port is A's tunnel):
+                # that local port leads to the other address for a while.
+                tunnels[0].terminate()
+                tunnels[0].wait(10)
+                tunnels[0] = _ssh_tunnel(through, via[FRONT_A])[0]
+                try:
+                    return passes(resources, rid, label)
+                finally:
+                    tunnels[0].terminate()
+                    tunnels[0].wait(10)
+                    tunnels[0] = _ssh_tunnel(FRONT_A, via[FRONT_A])[0]
+            specs = meta['vless_specs'] + resources
+            observed = ctx.rpc(dict(version=1, action='vless_state', id=PANEL_ID))['vlessState']
+            tt = ctx.rpc(dict(version=1, action='tt_state', id=WORKSPACE))['tt']['resources']
+            awg = ctx.rpc(dict(version=1, action='awg_state', id=WORKSPACE))['awgState']
+            ws = _compiler_workspace(specs, observed, meta['tt_spec'], tt, meta['awg_spec'], awg)
+            return all(_check_traffic(ctx, ws, rid, label))
+
+        w = spec(FRONT_W, '0.0.0.0', 'w.vless.test', FRONT_A)
+        v1 = spec(FRONT_V1, FRONT_A, 'vless.test', FRONT_A)
+        with lib.EchoFixtures(lib.BASE / 'protocols-tls'):
+            plan, _ = submit([w], 'wildcard_direct')
+            ctx.check('front' not in plan.get('vlessPlan', {}), 'no_front_without_collision')
+            ctx.check(_front_row(version, FRONT_W)['listen'] in ('0.0.0.0', ''), 'wildcard_row_direct')
+            ctx.check(passes([w], FRONT_W, 'w-direct'), 'wildcard_direct_passes')
+            payload = dict(version=1, workspaceId=WORKSPACE, panelId=PANEL_ID, users=VLESS_USERS,
+                           resources=meta['vless_specs'] + [w, v1])
+            old = ctx.rpc(dict(version=1, action='vless_plan', id=PANEL_ID, payload=json.dumps(payload)))
+            ctx.check(old.get('code') == 'vless_port_busy', 'device_without_front_refused')
+            asked = ctx.rpc(dict(version=1, action='vless_plan', id=PANEL_ID,
+                                 payload=json.dumps(dict(payload, front=False))))
+            shown = asked.get('vlessPlan', {}).get('front', {})
+            ctx.check(shown.get('required') and shown.get('create') and shown.get('install')
+                      and shown.get('moves') == [dict(id=FRONT_W, address='0.0.0.0')], 'plan_asks_to_move_wildcard')
+            submit([w, v1], 'merged', front=True)
+            ctx.check(active('tunhub-front'), 'front_started')
+            rows = {rid: _front_row(version, rid) for rid in (FRONT_W, FRONT_V1)}
+            ctx.check(all(r['listen'] == '127.0.0.1' and 20000 <= r['port'] < 32768 for r in rows.values()),
+                      'rows_on_loopback')
+            ctx.check(passes([w, v1], FRONT_V1, 'v1'), 'v1_through_front')
+            ctx.check(passes([w, v1], FRONT_W, 'w-a'), 'wildcard_through_front_a')
+            ctx.check(passes([w, v1], FRONT_W, 'w-b', through=FRONT_B), 'wildcard_through_front_b')
+            v2 = spec(FRONT_V2, FRONT_A, 'two.vless.test', FRONT_A)
+            v3 = spec(FRONT_V3, FRONT_B, 'vless.test', FRONT_B)
+            plan, _ = submit([w, v1, v2, v3], 'default_behind_front')
+            ctx.check(plan.get('vlessPlan', {}).get('front', {}).get('required') is False, 'no_question_with_front')
+            for rid, label in ((FRONT_V1, 'v1'), (FRONT_V2, 'v2'), (FRONT_V3, 'v3'), (FRONT_W, 'w')):
+                ctx.check(passes([w, v1, v2, v3], rid, label + '-all'), label + '_passes_with_four')
+            clash = dict(version=1, workspaceId=WORKSPACE, panelId=PANEL_ID, users=VLESS_USERS,
+                         resources=meta['vless_specs'] + [w, v1, v2, v3, spec(FRONT_V4, FRONT_A, 'VLESS.test', FRONT_A)])
+            response = ctx.rpc(dict(version=1, action='vless_plan', id=PANEL_ID, payload=json.dumps(clash)))
+            ctx.check(response.get('code') == 'front_sni_conflict', 'sni_clash_refused')
+            listed = ctx.rpc(dict(version=1, action='panel_discover'))
+            found = {i['name']: i for p in listed.get('panelDiscovery', {}).get('panels', []) for i in p['inbounds']}
+            mine = found.get('TunHub:%s:%s' % (WORKSPACE, FRONT_V1), {})
+            wild = found.get('TunHub:%s:%s' % (WORKSPACE, FRONT_W), {})
+            ctx.check((mine.get('listen'), mine.get('port'), wild.get('listen'), wild.get('port'))
+                      == (FRONT_A, 443, '0.0.0.0', 443) and 'port' in mine.get('front', {}), 'discovery_shows_address_443')
+            targets = json.loads(python('import sys, json; sys.path.insert(0, %r); import upgrade_probe; '
+                                        'print(json.dumps({k: [v["address"], v["port"]] for k, v in '
+                                        'upgrade_probe.vless_targets().items()}))' % ctx.rpc.runner_dir).stdout)
+            ctx.check(targets.get('vless:%d' % rows[FRONT_V1]['port']) == [FRONT_A, 443], 'upgrade_probe_through_front')
+            submit([w, v1, dict(v2, enabled=False, deleted=True), v3], 'deleted')
+            state = _front(ctx)
+            by = {g['address']: g for g in state.get('groups', [])}
+            ctx.check(active('tunhub-front') and not state.get('drift')
+                      and 'two.vless.test' not in dict(map(tuple, by.get(FRONT_A, {}).get('actual') or [])),
+                      'deletion_drops_route')
+            ctx.check(passes([w, v1, v3], FRONT_V1, 'v1-after'), 'v1_after_deletion')
+            python(f"""import sys
+from pathlib import Path
+sys.path.insert(0, '/usr/local/lib/tunhub-runner/{version}')
+from runner import Store
+import vless
+store = Store(Path('/var/lib/tunhub-runner'))
+api = vless.panel_for(store, {PANEL_ID!r})
+row = vless.locate(api.call('/panel/api/inbounds/list'), {WORKSPACE!r}, {FRONT_V1!r})
+api.call('/panel/api/inbounds/update/%d' % row['id'], dict(row, port=row['port'] + 1))
+store.close()
+""")
+            observed = {r['id']: r for r in ctx.rpc(dict(version=1, action='vless_state', id=PANEL_ID))['vlessState']}
+            ctx.check(observed.get(FRONT_V1, {}).get('reason') == 'front_moved', 'hand_move_reported')
+            ctx.check(_front_row(version, FRONT_V1)['port'] == rows[FRONT_V1]['port'] + 1, 'hand_move_not_corrected')
+    finally:
+        for proc in tunnels:
+            proc.terminate()
+            proc.wait(10)
+        if bridge is not None:
+            bridge.terminate()
+            bridge.wait(10)
+
+
 SCENARIOS = {
     'runner_upgrade': dict(run=runner_upgrade, timeout=900,
                            mutations={'installer_drops_jobs_db': 'upgrade_preserves_old_job'}),
@@ -3176,6 +3354,7 @@ SCENARIOS = {
     'ssh_guard_queue': dict(run=ssh_guard_queue, timeout=900,
                             mutations={'no_queued_job': 'install_waits_for_queue'}),
     'tls_front': dict(run=tls_front, timeout=1500, mutations={}),
+    'tls_front_vless': dict(run=tls_front_vless, timeout=2400, mutations={}),
     # Measurement only (--only xray_cold_start), not part of the default order.
     'xray_cold_start': dict(run=xray_cold_start, timeout=1500, mutations={}),
 }
@@ -3183,4 +3362,4 @@ ORDER = ['runner_upgrade', 'runner_incidents', 'ssh_guard_fresh', 'ssh_guard_swi
          'ssh_guard_removed', 'ssh_guard_ports', 'ssh_guard_interrupt', 'ssh_guard_queue', 'protocols', 'inbound_isolation', 'tt_metrics_upgrade', 'tt_certificate_takeover', 'tt_listen_move', 'reality_target', 'reality_target_lend',
          'vless_hot_clients', 'inbound_readiness', 'tt_component_update', 'tt_update_rollback', 'awg_update_rollback',
          'tt_update_window', 'awg_update_window',
-         'tls_front', 'upgrade_rollback', 'reboot']
+         'tls_front', 'tls_front_vless', 'upgrade_rollback', 'reboot']

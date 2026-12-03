@@ -90,6 +90,7 @@ TunHub — кроссплатформенное графическое прил�
 | `egress_network.py` | Перехват клиентских пакетов AWG через TPROXY без модификации трафика цепочки OUTPUT |
 | `egress_probe.py` | Локальные TCP/UDP пробы выхода через изолированный временный инстанс Xray |
 | `front.py` | Общий TLS-фронт на 443: свой экземпляр HAProxy (`tunhub-front.service`, `/etc/tunhub-front/`), группа и SNI-карта на каждый публичный IP, порт 80 (ACME/заглушка), runtime-маршруты без reload, RPC `front_state`/`front_plan`, задание `front_apply` |
+| `vless_front.py` | VLESS за фронтом: размещение в плане `vless_plan` (`front.required/moves/routes`, флаг `front` в запросе), транзакция в `vless_apply` (снимок фронта на шаге 0, один рестарт Xray, затем фронт; откат строк и фронта при сбое/отмене), discovery `IP:443` + `front.drift`, снятие маршрутов в `inbound_remove` |
 | `inbound_remove.py` | Атомарное удаление внешних инбаундов под защитой полных предварительных снимков |
 | `install.py` | Доверенный установщик runner: атомарная распаковка бандла в `/usr/local/lib/tunhub-runner/vN/` |
 | `managed_awg.py` | Слияние персональных пиров в native/Docker AWG с сохранением приватных ключей сервера |

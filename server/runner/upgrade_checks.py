@@ -218,11 +218,21 @@ def targets(store, component):
             return dict(inbounds=[])
         rows = panel_rows(store, panel)
         return dict(panelId=panel, inbounds=[dict(id=r['id'], enabled=bool(r.get('enable')), protocol=r.get('protocol'),
-                                                  name=r.get('remark', ''), port=r.get('port')) for r in rows])
+                                                  name=r.get('remark', ''), port=public_port(r)) for r in rows])
     except ComponentUpgradeError as error:
         return dict(error=error.code)
     except Exception:
         return dict(error='upgrade_checks_coverage')
+
+
+def public_port(row):
+    """The port the device checks a panel inbound on: 443 for one behind the
+    shared TLS front (its checks go through the front)."""
+    try:
+        import vless_front
+        return vless_front.public_port(row)
+    except Exception:
+        return row.get('port')
 
 
 def required(store, component, kind='component_upgrade_apply'):

@@ -600,7 +600,9 @@ def subset(desired, actual, _key=""):
     return desired == actual
 
 
-def wanted_inbound(payload, r, current=None):
+def wanted_inbound(payload, r, current=None, placed=None):
+    """The panel row of resource r; ``placed`` ({id: internal port}) puts a
+    resource behind the shared TLS front on 127.0.0.1:<port> (vless_front)."""
     keys = material(payload['workspaceId'], r['id'], r.get('realitySeed'))
     clients = [dict(id=client_id(payload['workspaceId'], r['id'], u['id']),
         email='ar_' + r['id'] + '_' + u['id'], enable=u['enabled'],
@@ -625,7 +627,8 @@ def wanted_inbound(payload, r, current=None):
         if 'sessionIDTable' in stream['xhttpSettings']:
             stream['xhttpSettings'].setdefault('sessionIDLength', '16-32')
     wanted = dict(remark=marker(payload['workspaceId'], r['id']), enable=r['enabled'],
-        listen=r['listen'], port=r['port'], protocol='vless', expiryTime=0,
+        listen='127.0.0.1' if placed and r['id'] in placed else r['listen'],
+        port=placed[r['id']] if placed and r['id'] in placed else r['port'], protocol='vless', expiryTime=0,
         settings=canonical(dict(clients=clients, decryption='none', fallbacks=[])),
         streamSettings=canonical(stream), sniffing=canonical(dict(enabled=True, destOverride=['http', 'tls', 'quic', 'fakedns'], metadataOnly=False, routeOnly=False)))
     if current:
@@ -705,6 +708,12 @@ def preflight(store, payload, api, rows=None):
     if not isinstance(rows, list): raise VlessError('vless_api_failed')
     saved = owned_rows(store)
     adopted = {}
+    import vless_front
+    now = vless_front.placed_now()
+    shared = vless_front.plan(store, payload, rows)
+    if shared and shared['required'] and 'front' not in payload:
+        raise VlessError('vless_port_busy')  # A device that does not know the shared port.
+    placed = shared['placed'] if shared else {}
     from relay_inbound import guard as relay_guard
     for r in payload['resources']:
         if 'adoption' in r:
@@ -714,7 +723,8 @@ def preflight(store, payload, api, rows=None):
                     if str(row.get('id')) == str(r['adoption'].get('sourceId')):
                         relay_guard(payload['panelId'], row['id'])
             import managed_existing
-            adopted[r['id']] = managed_existing.preflight(store, payload, r, saved.get(r['id']), 'vless', inbounds=rows)
+            adopted[r['id']] = managed_existing.preflight(store, payload, r, saved.get(r['id']), 'vless', inbounds=rows,
+                                                          placed=placed)
             continue
         current = locate(rows, payload['workspaceId'], r['id'])
         if current and (r['deleted'] or not r.get('internal', False)):
@@ -726,7 +736,7 @@ def preflight(store, payload, api, rows=None):
             if previous and previous.get('observedHash'):
                 matched = matches_observation(api, current, payload['workspaceId'], r['id'], previous['observedHash'])
             if not matched:
-                wanted = wanted_inbound(payload, r, current)
+                wanted = wanted_inbound(payload, r, current, placed=now)
                 desired = normal(wanted)
                 actual = normal(current)
                 for k in ('id', 'tag', 'up', 'down', 'total', 'userId', 'nodeId'):
@@ -754,7 +764,9 @@ def preflight(store, payload, api, rows=None):
     if any(p['workspaceId'] == payload['workspaceId'] and not p.get('deleted') and locate(rows, p['workspaceId'], rid) is not None and rid not in {r['id'] for r in payload['resources']} for rid, p in saved.items()):
         raise VlessError('vless_conflict')
     active = [r for r in payload['resources'] if r['enabled'] and not r['deleted'] and 'adoption' not in r]
-    reserved = [(r['listen'], r['port'], r['id']) for r in active]
+    # Where each inbound binds: behind the front on its internal port.
+    reserved = [('127.0.0.1', placed[r['id']], r['id']) if r['id'] in placed else (r['listen'], r['port'], r['id'])
+                for r in active]
     # Rows this plan deletes free their port before anything is created
     # (VlessApply runs deletions first): replacing RAW by XHTTP on one port.
     removing = [row for r in payload['resources'] if r['deleted'] and 'adoption' not in r
@@ -782,13 +794,17 @@ def preflight(store, payload, api, rows=None):
             if b'does match certificate' not in matched: raise VlessError('vless_invalid')
             command(['/usr/bin/openssl','x509','-in',r['certificate'],'-noout','-checkend','3600'])
             # Xray validates key matching and file readability below.
-        config = wanted_inbound(payload, r)
-        inbound = dict(listen=r['listen'], port=r['port'], protocol='vless',
+        config = wanted_inbound(payload, r, placed=placed)
+        inbound = dict(listen=config['listen'], port=config['port'], protocol='vless',
             settings=json.loads(config['settings']), streamSettings=json.loads(config['streamSettings']))
         inbound['settings']['clients'] = [c for c in inbound['settings']['clients'] if c['enable']]
         command([str(PANEL / 'bin/xray-linux-amd64'),'run','-test','-config','stdin:'], input_data=canonical(dict(inbounds=[inbound],outbounds=[dict(protocol='freedom')])).encode())
-    fingerprint = digest(dict(rows=sorted([normal(r) for r in rows], key=lambda r:r['id']), saved=saved, desired=payload, adopted=adopted))
-    return dict(fingerprint=fingerprint, resources=len(payload['resources']), users=len(payload['users']),
+    covered = dict(rows=sorted([normal(r) for r in rows], key=lambda r:r['id']), saved=saved, desired=payload, adopted=adopted)
+    if shared:
+        covered['front'] = vless_front.digested(shared)
+    fingerprint = digest(covered)
+    extra = dict(front=vless_front.public(shared), _front=shared) if shared else {}
+    return dict(fingerprint=fingerprint, resources=len(payload['resources']), users=len(payload['users']), **extra,
                 creates=sum(locate(rows,payload['workspaceId'],r['id']) is None and not r['deleted'] for r in payload['resources']),
                 deletes=sum(r['deleted'] and locate(rows,payload['workspaceId'],r['id']) is not None for r in payload['resources']),
                 updates=sum(locate(rows,payload['workspaceId'],r['id']) is not None and not r['deleted'] for r in payload['resources']))
@@ -797,7 +813,9 @@ def preflight(store, payload, api, rows=None):
 def plan(store, req):
     payload = parse_payload(req['payload'])
     if payload['panelId'] != req['id']: raise VlessError()
-    return preflight(store, payload, panel_for(store, payload['panelId']))
+    result = preflight(store, payload, panel_for(store, payload['panelId']))
+    result.pop('_front', None)
+    return result
 
 
 def state(store, panel_id, pending_job=None, api=None):
@@ -805,6 +823,8 @@ def state(store, panel_id, pending_job=None, api=None):
         api = panel_for(store, panel_id)
     rows = api.call('/panel/api/inbounds/list')
     result = []
+    import vless_front
+    placed = vless_front.placed_now()
     for rid, saved in owned_rows(store).items():
         if saved.get('adopted'):
             import managed_existing
@@ -847,7 +867,7 @@ def state(store, panel_id, pending_job=None, api=None):
                         resources=[saved['spec']],
                         users=[{'id': c['id'], 'enabled': c.get('enable', c.get('enabled', True))} for c in saved.get('clients', [])]
                     )
-                    wanted = wanted_inbound(payload, saved['spec'], current)
+                    wanted = wanted_inbound(payload, saved['spec'], current, placed=placed)
                     ok, _ = verify_inbound_spec(wanted, current)
                     if ok:
                         confirmed = True
@@ -858,7 +878,7 @@ def state(store, panel_id, pending_job=None, api=None):
             publicKey=saved['publicKey'], shortId=saved['shortId'],
             clients=saved['clients'], revision=saved['revision'])
         if not confirmed and current is not None:
-            observation['reason'] = unconfirmed_reason(current)
+            observation['reason'] = unconfirmed_reason(current, placed.get(rid))
         result.append(observation)
     return result
 
@@ -866,10 +886,14 @@ def state(store, panel_id, pending_job=None, api=None):
 PROBE_EMAIL = 'ar_probe_'
 
 
-def unconfirmed_reason(row):
+def unconfirmed_reason(row, port=None):
     """Why a readable row differs from what was confirmed: a diagnostic
-    client of a connection check is still in it (it goes with the check), or
-    the row itself changed."""
+    client of a connection check is still in it (it goes with the check),
+    its listen or port no longer match its route behind the front (moved in
+    3x-ui by hand, ``port`` the route's; not corrected), or the row itself
+    changed."""
+    if port is not None and (_wild(row.get('listen')) != '127.0.0.1' or row.get('port') != port):
+        return 'front_moved'
     settings = normal(row).get('settings')
     clients = settings.get('clients') if isinstance(settings, dict) else None
     if any(isinstance(c, dict) and str(c.get('email') or '').startswith(PROBE_EMAIL) for c in clients or []):
@@ -1003,17 +1027,23 @@ class VlessApply:
                 refs = {r['id']: capture(row, listed) for r in deleted
                         if (row := locate(rows, p['workspaceId'], r['id'])) is not None}
                 atomic_file(backup, canonical(dict(rows=rows, resources=owned_rows(self.store), clientRefs=refs)).encode())
+            if preview.get('_front'):
+                import vless_front
+                vless_front.prepare(self.store, job_id, preview['_front'], p)
             code = 'vless_preparing'
         elif checkpoint <= len(p['resources']):
             r = p['resources'][self.order[checkpoint - 1]]
+            import vless_front
+            placed = vless_front.placed(self.store, job_id)
             if 'adoption' in r:
                 import managed_existing
-                managed_existing.apply(self.store, self.req, p, r, owned_rows(self.store).get(r['id']), 'vless', checkpoint)
+                managed_existing.apply(self.store, self.req, p, r, owned_rows(self.store).get(r['id']), 'vless', checkpoint,
+                                       placed=placed)
                 return
             rows = api.call('/panel/api/inbounds/list')
             current = locate(rows, p['workspaceId'], r['id'])
             previous = owned_rows(self.store).get(r['id'])
-            wanted = wanted_inbound(p, r, current)
+            wanted = wanted_inbound(p, r, current, placed=placed)
             desired = normal(wanted)
             for k in ('id','tag','up','down','total','userId','nodeId'): desired.pop(k,None)
             already = current is None if r['deleted'] else current is not None and subset(desired, normal(current))
@@ -1058,11 +1088,16 @@ class VlessApply:
                 self.store.checkpoint(job_id, checkpoint + 1, 'vless_applying', self.req['count'])
             return
         else:
+            import vless_front
+            vless_front.placed(self.store, job_id)  # Not after an undo.
             restarted = needs_restart(self.store, p, api.call('/panel/api/inbounds/list'), job_id)
             if restarted:
                 restart(api)
             for r in state(self.store, p['panelId'], pending_job=job_id, api=api):
                 if r['workspaceId'] == p['workspaceId'] and not r['confirmed']: raise VlessError('vless_conflict')
+            # Then the shared TLS front: its routes once the rows listen behind it.
+            routed = vless_front.finish(self.store, job_id)
+            restarted = restarted or routed
             # The device checks right after the job and repeats a failure
             # only when told the inbounds may still be starting (v112+).
             # Without a restart the running Xray already serves them. After
@@ -1097,6 +1132,10 @@ class VlessApply:
         partially applied state; the final restart/verification step is not
         a single resource). Raises when restoring failed."""
         p = self.payload
+        import vless_front
+        if checkpoint >= 1 and vless_front.transactional(vless_front.read(self.store, self.req['id'])):
+            # Behind the shared front: rows and front back to the snapshot.
+            return vless_front.undo(self.store, self.req['id'], p, panel_for(self.store, p['panelId']))
         if not 1 <= checkpoint <= len(p['resources']):
             return None
         r = p['resources'][self.order[checkpoint - 1]]
@@ -1149,6 +1188,10 @@ def tls_endpoints(rows):
         else:
             continue
         host, port = probe_address(value.get('listen')), value.get('port')
+        if host == '127.0.0.1' and type(port) is int:
+            # Behind the shared front: the handshake goes through it.
+            from front import endpoint
+            host, port = endpoint(port) or (host, port)
         if host and type(port) is int and names and isinstance(names[0], str) and names[0]:
             found.append((host, port, names[0]))
     return found
