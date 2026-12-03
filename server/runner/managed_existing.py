@@ -13,7 +13,7 @@ import re
 
 from sysutil import create_key, key_valid
 from panel import PanelError, atomic_file, safe_file
-from vless import VlessError, canonical, digest, unconfirmed_reason
+from vless import VlessError, canonical, digest, payload_revision, unconfirmed_reason
 
 TABLES = {'vless': 'vless_resources', 'awg': 'awg_resources', 'tt': 'tt_resources'}
 
@@ -154,7 +154,7 @@ def apply(store, req, p, r, old, protocol, checkpoint, placed=None):
         )
         if protocol == 'vless':
             record['panelId'] = p['panelId']
-        record['revision'] = digest(p)
+        record['revision'] = payload_revision(p)
         record['jobId'] = req['id']
         with store.db:
             store.db.execute('INSERT INTO ' + TABLES[protocol] + ' VALUES (?,?) '
@@ -196,7 +196,7 @@ def apply(store, req, p, r, old, protocol, checkpoint, placed=None):
         from vless import panel_for
         cleanup(panel_for(store, p['panelId']), intent.get('cleanupClients', []))
     data = dict(intent['record'], adopted=True, deleted=r['deleted'], workspaceId=p['workspaceId'],
-                panelId=p['panelId'], spec=r, revision=digest(p),
+                panelId=p['panelId'], spec=r, revision=payload_revision(p),
                 keyId=intent['keyId'], jobId=req['id'],
                 observedHash=observed['fingerprint'])
     if protocol != 'vless':
@@ -312,7 +312,7 @@ def recover_vless_readback(store, saved, observed):
         payload = vless.parse_payload(request['payload'])
         resource = next((r for r in payload['resources'] if r['id'] == saved['spec']['id']), None)
         if (resource != saved['spec'] or payload['workspaceId'] != saved['workspaceId']
-                or payload['panelId'] != saved['panelId'] or digest(payload) != saved['revision']):
+                or payload['panelId'] != saved['panelId'] or payload_revision(payload) != saved['revision']):
             return observed
         intent = read_intent(intent_path(store, saved['jobId'], resource['id']))
         if (intent['requestHash'] != request_hash(payload, 'vless', resource['id'])

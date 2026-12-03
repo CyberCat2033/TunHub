@@ -124,7 +124,7 @@ class Remote implements RunnerTransport {
                 'workspaceId': p['workspaceId'],
                 'spec': s,
                 'confirmed': true,
-                'revision': vlessRevision(Map<String, Object?>.from(p)),
+                'revision': vlessRevision(withoutFrontFlag(p)),
                 'publicKey': 'A' * 43,
                 'shortId': '0123456789abcdef',
                 'clients': [

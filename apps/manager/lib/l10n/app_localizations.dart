@@ -11653,6 +11653,372 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Not checked now: the last known state'**
   String get sshGuardStale;
+
+  /// No description provided for @frontTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Shared port 443'**
+  String get frontTitle;
+
+  /// No description provided for @frontSummary.
+  ///
+  /// In en, this message translates to:
+  /// **'VLESS and TrustTunnel can share port 443 of one IP: the server tells them apart by the domain name (SNI) without decrypting traffic. Resources saved on 443 then join it.'**
+  String get frontSummary;
+
+  /// No description provided for @frontEnabledSummary.
+  ///
+  /// In en, this message translates to:
+  /// **'Port 443 is shared: connections go to the resource whose domain name (SNI) they ask for.'**
+  String get frontEnabledSummary;
+
+  /// No description provided for @frontEnable.
+  ///
+  /// In en, this message translates to:
+  /// **'Enable'**
+  String get frontEnable;
+
+  /// No description provided for @frontDisable.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove shared port'**
+  String get frontDisable;
+
+  /// No description provided for @frontDisableTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove the shared port?'**
+  String get frontDisableTitle;
+
+  /// No description provided for @frontDisableHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'HAProxy stops and frees ports 443 and 80. No resource works behind it now.'**
+  String get frontDisableHelp;
+
+  /// No description provided for @frontDisableBlocked.
+  ///
+  /// In en, this message translates to:
+  /// **'Resources still work behind the shared port. Move them to their own ports first.'**
+  String get frontDisableBlocked;
+
+  /// No description provided for @frontDrift.
+  ///
+  /// In en, this message translates to:
+  /// **'The shared port differs from what the app set: its files, service or routes were changed on the server.'**
+  String get frontDrift;
+
+  /// No description provided for @frontInactive.
+  ///
+  /// In en, this message translates to:
+  /// **'The shared port service (HAProxy) is not running.'**
+  String get frontInactive;
+
+  /// No description provided for @frontStateFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not read the shared port state.'**
+  String get frontStateFailed;
+
+  /// No description provided for @frontGroupBusy.
+  ///
+  /// In en, this message translates to:
+  /// **'Port 443 on this IP is held by another service: the shared port does not use it.'**
+  String get frontGroupBusy;
+
+  /// No description provided for @frontGroupDirect.
+  ///
+  /// In en, this message translates to:
+  /// **'{names} uses 443 on this IP directly. It can move behind the shared port from its card.'**
+  String frontGroupDirect(String names);
+
+  /// No description provided for @frontGroupMissing.
+  ///
+  /// In en, this message translates to:
+  /// **'This IP is no longer on the server.'**
+  String get frontGroupMissing;
+
+  /// No description provided for @frontGroupEmpty.
+  ///
+  /// In en, this message translates to:
+  /// **'No resources: connections are accepted and closed.'**
+  String get frontGroupEmpty;
+
+  /// No description provided for @frontServerNames.
+  ///
+  /// In en, this message translates to:
+  /// **'SNI: {names}'**
+  String frontServerNames(String names);
+
+  /// No description provided for @frontBackendSilent.
+  ///
+  /// In en, this message translates to:
+  /// **'Does not listen where the shared port sends it: it was changed outside the app.'**
+  String get frontBackendSilent;
+
+  /// No description provided for @frontDefault.
+  ///
+  /// In en, this message translates to:
+  /// **'Default'**
+  String get frontDefault;
+
+  /// No description provided for @frontMakeDefault.
+  ///
+  /// In en, this message translates to:
+  /// **'Make default'**
+  String get frontMakeDefault;
+
+  /// No description provided for @frontDefaultHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'Connections with an unknown SNI go to the default resource.'**
+  String get frontDefaultHelp;
+
+  /// No description provided for @frontDetails.
+  ///
+  /// In en, this message translates to:
+  /// **'Technical details'**
+  String get frontDetails;
+
+  /// No description provided for @frontAcmePort.
+  ///
+  /// In en, this message translates to:
+  /// **'Certificates (ACME on port 80)'**
+  String get frontAcmePort;
+
+  /// No description provided for @frontChoiceShared.
+  ///
+  /// In en, this message translates to:
+  /// **'Shared port 443'**
+  String get frontChoiceShared;
+
+  /// No description provided for @frontChoiceSharedHint.
+  ///
+  /// In en, this message translates to:
+  /// **'{names} already uses 443 here. The server tells them apart by SNI.'**
+  String frontChoiceSharedHint(String names);
+
+  /// No description provided for @frontChoiceSeparate.
+  ///
+  /// In en, this message translates to:
+  /// **'Separate port 8443'**
+  String get frontChoiceSeparate;
+
+  /// No description provided for @frontChoiceSeparateHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Clients connect to 8443; port 443 stays as it is.'**
+  String get frontChoiceSeparateHint;
+
+  /// No description provided for @frontRecommended.
+  ///
+  /// In en, this message translates to:
+  /// **'Recommended'**
+  String get frontRecommended;
+
+  /// No description provided for @frontBehind.
+  ///
+  /// In en, this message translates to:
+  /// **'Behind the shared port: the server routes connections to it by SNI.'**
+  String get frontBehind;
+
+  /// No description provided for @frontBlockedSni.
+  ///
+  /// In en, this message translates to:
+  /// **'The shared port 443 is unavailable: {name} uses the same SNI.'**
+  String frontBlockedSni(String name);
+
+  /// No description provided for @frontBlockedSniRouted.
+  ///
+  /// In en, this message translates to:
+  /// **'The shared port 443 is unavailable: this SNI is already used on this IP.'**
+  String get frontBlockedSniRouted;
+
+  /// No description provided for @frontBlockedForeign.
+  ///
+  /// In en, this message translates to:
+  /// **'The shared port 443 is unavailable: another service holds 443 on this IP.'**
+  String get frontBlockedForeign;
+
+  /// No description provided for @frontBlockedNotTls.
+  ///
+  /// In en, this message translates to:
+  /// **'The shared port 443 is unavailable: only REALITY, TLS and TrustTunnel can share it.'**
+  String get frontBlockedNotTls;
+
+  /// No description provided for @frontQuicOff.
+  ///
+  /// In en, this message translates to:
+  /// **'Behind the shared port QUIC is off: TrustTunnel works over TCP.'**
+  String get frontQuicOff;
+
+  /// No description provided for @frontMoveWarning.
+  ///
+  /// In en, this message translates to:
+  /// **'Clients\' port changes to 443: update their subscriptions after saving.'**
+  String get frontMoveWarning;
+
+  /// No description provided for @frontJoinTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Share port 443?'**
+  String get frontJoinTitle;
+
+  /// No description provided for @frontJoinBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Port 443 of this IP will be shared through HAProxy: the server routes connections by SNI without decrypting them.'**
+  String get frontJoinBody;
+
+  /// No description provided for @frontJoinInstall.
+  ///
+  /// In en, this message translates to:
+  /// **'HAProxy will be installed on the server; it also takes port 80 for certificates.'**
+  String get frontJoinInstall;
+
+  /// No description provided for @frontJoinMoves.
+  ///
+  /// In en, this message translates to:
+  /// **'Moves behind the shared port'**
+  String get frontJoinMoves;
+
+  /// No description provided for @frontJoinQuic.
+  ///
+  /// In en, this message translates to:
+  /// **'QUIC turns off for {names}: TrustTunnel keeps working over TCP.'**
+  String frontJoinQuic(String names);
+
+  /// No description provided for @frontJoinBreak.
+  ///
+  /// In en, this message translates to:
+  /// **'Connections drop for a few seconds while the services restart.'**
+  String get frontJoinBreak;
+
+  /// No description provided for @frontJoinConfirm.
+  ///
+  /// In en, this message translates to:
+  /// **'Share'**
+  String get frontJoinConfirm;
+
+  /// No description provided for @frontConfirmNeeded.
+  ///
+  /// In en, this message translates to:
+  /// **'Port 443 is shared with another resource: the change waits for your confirmation. Save it again, or choose a separate port.'**
+  String get frontConfirmNeeded;
+
+  /// No description provided for @frontHintMove.
+  ///
+  /// In en, this message translates to:
+  /// **'Can move to 443 through the shared port.'**
+  String get frontHintMove;
+
+  /// No description provided for @frontHintAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Move to 443'**
+  String get frontHintAction;
+
+  /// No description provided for @frontMoved.
+  ///
+  /// In en, this message translates to:
+  /// **'Behind the shared port this resource no longer listens where connections are sent: it was changed outside the app (in 3x-ui).'**
+  String get frontMoved;
+
+  /// No description provided for @frontSniConflict.
+  ///
+  /// In en, this message translates to:
+  /// **'Two resources on this IP use the same SNI. Change the SNI of one of them.'**
+  String get frontSniConflict;
+
+  /// No description provided for @frontAddressMissing.
+  ///
+  /// In en, this message translates to:
+  /// **'The IP of the resource is not on the server.'**
+  String get frontAddressMissing;
+
+  /// No description provided for @frontPortBusy.
+  ///
+  /// In en, this message translates to:
+  /// **'Port 443 is held by another service on every IP.'**
+  String get frontPortBusy;
+
+  /// No description provided for @frontInUse.
+  ///
+  /// In en, this message translates to:
+  /// **'Resources still work behind the shared port. Move them to their own ports first.'**
+  String get frontInUse;
+
+  /// No description provided for @frontMissing.
+  ///
+  /// In en, this message translates to:
+  /// **'The server has no shared port.'**
+  String get frontMissing;
+
+  /// No description provided for @frontUnsupported.
+  ///
+  /// In en, this message translates to:
+  /// **'The HAProxy version on the server is too old for the shared port.'**
+  String get frontUnsupported;
+
+  /// No description provided for @frontPackageFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not install HAProxy.'**
+  String get frontPackageFailed;
+
+  /// No description provided for @frontConfigFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'HAProxy did not accept the shared port settings; nothing was changed.'**
+  String get frontConfigFailed;
+
+  /// No description provided for @frontServiceFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'The shared port service did not start; the previous state was restored.'**
+  String get frontServiceFailed;
+
+  /// No description provided for @frontRollbackFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'The shared port failed and the previous state could not be fully restored. Check the server.'**
+  String get frontRollbackFailed;
+
+  /// No description provided for @frontFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'The shared port could not be changed.'**
+  String get frontFailed;
+
+  /// No description provided for @frontPreparing.
+  ///
+  /// In en, this message translates to:
+  /// **'Preparing the shared port'**
+  String get frontPreparing;
+
+  /// No description provided for @frontInstalling.
+  ///
+  /// In en, this message translates to:
+  /// **'Installing HAProxy'**
+  String get frontInstalling;
+
+  /// No description provided for @frontConfiguring.
+  ///
+  /// In en, this message translates to:
+  /// **'Configuring the shared port'**
+  String get frontConfiguring;
+
+  /// No description provided for @frontApplying.
+  ///
+  /// In en, this message translates to:
+  /// **'Moving resources behind the shared port'**
+  String get frontApplying;
+
+  /// No description provided for @frontChecking.
+  ///
+  /// In en, this message translates to:
+  /// **'Checking connections through the shared port'**
+  String get frontChecking;
 }
 
 class _AppLocalizationsDelegate

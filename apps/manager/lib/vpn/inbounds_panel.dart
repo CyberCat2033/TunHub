@@ -24,6 +24,7 @@ import 'reality_search_server.dart';
 import 'reality_search_controller.dart';
 import 'reality_target_page.dart';
 import 'relay_inbound_view.dart';
+import 'shared_port.dart';
 import '../protocol_icon.dart';
 
 class InboundsPanel extends StatefulWidget {
@@ -892,10 +893,40 @@ class InboundsPanelState extends State<InboundsPanel> {
                           ],
                           footer: selection.active
                               ? null
-                              : ConnectionCheckView(
-                                  controller: c,
-                                  target: (target: serverId, resource: r.id),
-                                  onEdit: () => _edit(context, r),
+                              : Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    ConnectionCheckView(
+                                      controller: c,
+                                      target: (
+                                        target: serverId,
+                                        resource: r.id,
+                                      ),
+                                      onEdit: () => _edit(context, r),
+                                    ),
+                                    SharedPortCardNote(
+                                      controller: c,
+                                      serverId: serverId,
+                                      target: serverId,
+                                      spec: r.spec,
+                                      front: runner?.front,
+                                      onMove: !c.canMutate
+                                          ? null
+                                          : () => _edit(
+                                              context,
+                                              VlessInbound(
+                                                serverId: serverId,
+                                                spec: {
+                                                  ...r.spec,
+                                                  'port': sharedTlsPort,
+                                                  'externalPort': sharedTlsPort,
+                                                },
+                                              ),
+                                              true,
+                                            ),
+                                    ),
+                                  ],
                                 ),
                           storageId: r.id,
                           title: r.spec['name'] as String,
@@ -1074,7 +1105,11 @@ class InboundsPanelState extends State<InboundsPanel> {
         null => null,
       };
 
-  Future<void> _edit(BuildContext context, [VlessInbound? inbound]) async {
+  Future<void> _edit(
+    BuildContext context, [
+    VlessInbound? inbound,
+    bool moving = false,
+  ]) async {
     if (runner != null &&
         (!await showPanelLogin(context, runner!) || !context.mounted)) {
       return;
@@ -1092,7 +1127,14 @@ class InboundsPanelState extends State<InboundsPanel> {
     }
     final search = realitySearch;
     await search?.ready;
+    // The form tells a free 443 from one shared through the TLS front.
+    await runner?.refreshFront();
     if (!context.mounted) return;
+    final held = controller.heldPorts(
+      serverId,
+      software: runner?.software?.call(),
+      own: inbound?.spec,
+    );
     final result = await showDialog<VlessInbound>(
       context: context,
       builder: (context) => InboundForm(
@@ -1101,9 +1143,13 @@ class InboundsPanelState extends State<InboundsPanel> {
         motion: motion,
         inbound: inbound,
         defaultEndpoint: endpointHost,
-        heldPorts: controller.heldPorts(
-          serverId,
-          software: runner?.software?.call(),
+        heldPorts: held,
+        moving: moving,
+        sharedPort: sharedPortCheck(
+          controller: controller,
+          serverId: serverId,
+          front: runner?.front,
+          held: held,
           own: inbound?.spec,
         ),
         scanReality: runner?.scanReality,
@@ -1121,13 +1167,14 @@ class InboundsPanelState extends State<InboundsPanel> {
         duration: AppMotion.duration(context, motion),
       ),
     );
-    if (result == null) return;
+    if (result == null || !context.mounted) return;
     await saveAndApply(
       controller,
       target: serverId,
       save: () => controller.saveInbound(result),
       added: inbound == null && !result.deleted,
       deleted: result.deleted && inbound != null && !inbound.deleted,
+      context: context,
     );
   }
 }
@@ -1140,6 +1187,8 @@ class InboundForm extends StatefulWidget {
     this.inbound,
     this.defaultEndpoint = '',
     this.heldPorts = const [],
+    this.sharedPort,
+    this.moving = false,
     this.scanReality,
     this.findTarget,
     super.key,
@@ -1148,6 +1197,12 @@ class InboundForm extends StatefulWidget {
   final NetworkController network;
   final MotionPreference motion;
   final VlessInbound? inbound;
+
+  /// What 443 offers this inbound through the shared TLS front.
+  final SharedPortCheck? sharedPort;
+
+  /// Opened to move the inbound to 443: its clients change port.
+  final bool moving;
 
   final String defaultEndpoint;
 
@@ -1212,6 +1267,11 @@ class _InboundFormState extends State<InboundForm> {
       held: widget.heldPorts,
       automatic: widget.inbound == null,
       onChanged: () => setState(() {}),
+      shared: widget.sharedPort == null
+          ? null
+          : (listen) => widget.sharedPort!(listen, [
+              fields['sni']!.text.trim(),
+            ], spec['security'] == 'reality' || spec['security'] == 'tls'),
     );
     if (spec['transport'] == 'xhttp') {
       spec['xhttp'] = xhttpFormDefaults(spec['xhttp'] as Map? ?? {});
@@ -1438,6 +1498,7 @@ class _InboundFormState extends State<InboundForm> {
                 number: true,
                 error: portAssist.error(l),
               ),
+              SharedPortSection(assist: portAssist, moving: widget.moving),
             ],
           ),
           AppFormSection(

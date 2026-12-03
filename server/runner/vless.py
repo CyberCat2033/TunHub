@@ -41,6 +41,12 @@ def digest(value):
     return hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
+def payload_revision(p):
+    """The revision of a VLESS/TrustTunnel payload as the app computes it:
+    without the ``front`` consent flag, which is not part of the desired state."""
+    return digest({k: v for k, v in p.items() if k != 'front'})
+
+
 def parse_payload(raw):
     def pairs(entries):
         result = {}
@@ -1081,7 +1087,7 @@ class VlessApply:
             keys = material(p['workspaceId'], r['id'], r.get('realitySeed'))
             data = dict(workspaceId=p['workspaceId'], panelId=p['panelId'], spec=r,
                 observedHash=digest(normal(observed)) if observed else None, deleted=r['deleted'],
-                publicKey=keys['publicKey'], shortId=keys['shortId'], revision=digest(p),
+                publicKey=keys['publicKey'], shortId=keys['shortId'], revision=payload_revision(p),
                 clients=[dict(id=u['id'], uuid=client_id(p['workspaceId'],r['id'],u['id']),enabled=u['enabled']) for u in p['users'] if not r.get('internal', False)])
             with db:
                 db.execute('INSERT INTO vless_resources VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data', (r['id'], canonical(data)))

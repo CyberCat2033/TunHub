@@ -8,6 +8,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Shared port 443 for VLESS and TrustTunnel: resources on one IP share 443 through HAProxy on the server, told apart by SNI without decrypting traffic. When 443 is taken by your own TLS resource, the VLESS and TrustTunnel forms offer “Shared port 443” (recommended) or “Separate port 8443” instead of silently taking 8443, and say why when 443 cannot be shared; with a shared port already set up, 443 is used by itself. Nothing moves until you confirm: the dialog lists what moves, where TrustTunnel QUIC turns off, and warns of a short break. Server → About has a “Shared port 443” card: enable it, see each IP with its resources, SNI and default route, change the default, remove it when nothing is behind it. A resource on another port next to a TLS resource on 443 shows “Can move to 443 through the shared port”.
 - Linux: the primary selection works. Text selected in a field or in selectable text can be pasted into another app with the middle mouse button, and a middle click on a text field pastes the text selected elsewhere at the click point. Password fields never share their text. Ctrl+C/V is unchanged.
 
 ### Changed

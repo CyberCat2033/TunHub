@@ -153,7 +153,7 @@ class AdoptionRemote extends f.Remote {
             'workspaceId': p['workspaceId'],
             'spec': row,
             'confirmed': true,
-            'revision': vlessRevision(Map<String, Object?>.from(p)),
+            'revision': vlessRevision(withoutFrontFlag(p)),
             'proxy': protocol == 'vless'
                 ? {
                     'type': 'vless',

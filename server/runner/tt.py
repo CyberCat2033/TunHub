@@ -12,7 +12,7 @@ import socket
 from sysutil import create_key, key_valid, listeners_overlap
 from components import installed, usable
 from panel import atomic_file, restore_backup
-from tt_common import (ROOT, TtError, active, address, at_least_one, available, canonical, digest, foreign, forward_protocol,
+from tt_common import (ROOT, TtError, active, address, at_least_one, available, canonical, digest, payload_revision, foreign, forward_protocol,
     domain, file_lock, hash_file, identifier, ip, lock, mkdir, read, run, safe_path, split_address,
     own_names, toml_bytes, toml_loads)
 from tt_contract import SCHEMA
@@ -87,11 +87,35 @@ def prerequisites():
 PROBE_CODES = dict(auth_failure_status_code=405, non_connect_auth_failure_status_code=404)
 
 
+def shareable(store):
+    """Whether 443 can be shared through the TLS front: the front exists,
+    or a TLS resource of ours (VLESS REALITY/TLS, TrustTunnel) holds 443.
+    The app then offers the shared port, not a silent 8443."""
+    import front
+    try:
+        if front.load() is not None:
+            return True
+    except Exception:
+        return False
+    if store is None:
+        return False
+    rows = [(r, 'tt') for r in store.db.execute('SELECT data FROM tt_resources')]
+    rows += [(r, 'vless') for r in store.db.execute('SELECT data FROM vless_resources')]
+    for row, kind in rows:
+        spec = json.loads(row['data']).get('spec') or {}
+        if spec.get('enabled') and not spec.get('deleted') and spec.get('port') == 443 and (
+                kind == 'tt' or spec.get('security') in ('reality', 'tls')):
+            return True
+    return False
+
+
 def defaults(store):
     prerequisites()
     # HTTP/2 is the default. A busy wildcard bind can still be free on the
     # specific address selected in the editor; preflight checks that binding.
-    port = next((p for p in (443, 8443) if available('0.0.0.0', p)), 443)
+    # 443 held by the front or by our own TLS resource stays 443: the editor
+    # offers the shared port (front_join plans it on save).
+    port = next((p for p in (443, 8443) if available('0.0.0.0', p) or p == 443 and shareable(store)), 443)
     return dict(id=secrets.token_hex(16), name='TrustTunnel', enabled=True, deleted=False,
         listen='0.0.0.0', endpoint='', port=port, externalPort=port, domain='',
         certificateId='', quic=False, ipv6=False, allowPrivate=False,
@@ -171,7 +195,7 @@ def desired(p, spec, old, preview=False, placed=None):
         '[Install]\nWantedBy=multi-user.target\n').encode()
     data = [toml_bytes(vpn), toml_bytes(hosts), toml_bytes(creds), service]
     saved = dict(workspaceId=p['workspaceId'], spec=spec, clients=clients, keyId=key_id,
-        revision=digest(p), hashes=[hashlib.sha256(b).hexdigest() for b in data])
+        revision=payload_revision(p), hashes=[hashlib.sha256(b).hexdigest() for b in data])
     if placed:
         saved['placed'] = placed
     return saved, data
@@ -320,7 +344,7 @@ class TtApply:
                     return
                 if r['deleted']:
                     if old is None: raise TtError('tt_conflict')
-                    wanted={**old,'spec':r,'revision':digest(p)};data=[]
+                    wanted={**old,'spec':r,'revision':payload_revision(p)};data=[]
                 else: wanted,data=desired(p,r,old,placed=placed)
                 before=current_hashes(r['id'])
                 after=[None]*4 if r['deleted'] else wanted['hashes']
@@ -374,7 +398,7 @@ class TtApply:
             else:
                 import tt_front
                 tt_front.placed(self.store, req['id'])  # Not after an undo.
-                if any(not r['confirmed'] or r['revision'] != digest(p) for r in state(self.store,p['workspaceId'],pending_job=req['id'])): raise TtError('tt_conflict')
+                if any(not r['confirmed'] or r['revision'] != payload_revision(p) for r in state(self.store,p['workspaceId'],pending_job=req['id'])): raise TtError('tt_conflict')
                 # Then the shared TLS front: VLESS holders move, then its routes.
                 tt_front.finish(self.store, req['id'])
                 # Every enabled endpoint completed a TLS handshake with its

@@ -5,6 +5,7 @@ import '../l10n/app_localizations.dart';
 import '../runner/panel_login_view.dart';
 import '../runner/runner_controller.dart';
 import 'adoption_spec.dart';
+import 'shared_port.dart';
 import 'vpn_controller.dart';
 import 'vpn_strings.dart';
 
@@ -102,13 +103,15 @@ Future<void> adoptExistingResource(
 
 /// The save step shared by the VLESS, AmneziaWG and TrustTunnel panels
 /// (UI-52): haptics follow a successful save, and only then is [target]
-/// planned and applied.
+/// planned and applied. With [context], a plan that needs the shared port
+/// 443 asks the person first ([resolveSharedPort]).
 Future<void> saveAndApply(
   VpnController controller, {
   required String target,
   required Future<void> Function() save,
   bool added = false,
   bool deleted = false,
+  BuildContext? context,
 }) async {
   await save();
   if (controller.error != null) return;
@@ -118,6 +121,9 @@ Future<void> saveAndApply(
     AppHaptics.added();
   }
   await controller.prepareAndApply(serverIds: {target});
+  if (context != null && context.mounted) {
+    await resolveSharedPort(context, controller, target);
+  }
 }
 
 Future<Map<String, Object?>?> editAdoptedResource(

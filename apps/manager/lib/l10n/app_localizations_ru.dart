@@ -6818,4 +6818,224 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get sshGuardStale =>
       'Сейчас не проверено: последнее известное состояние';
+
+  @override
+  String get frontTitle => 'Общий порт 443';
+
+  @override
+  String get frontSummary =>
+      'VLESS и TrustTunnel смогут работать на одном порту 443 одного IP: сервер различает их по доменному имени (SNI), не расшифровывая трафик. Ресурсы, сохранённые на 443, встают за него.';
+
+  @override
+  String get frontEnabledSummary =>
+      'Порт 443 общий: подключение уходит в тот ресурс, чьё доменное имя (SNI) оно запрашивает.';
+
+  @override
+  String get frontEnable => 'Включить';
+
+  @override
+  String get frontDisable => 'Снять общий порт';
+
+  @override
+  String get frontDisableTitle => 'Снять общий порт?';
+
+  @override
+  String get frontDisableHelp =>
+      'HAProxy остановится и освободит порты 443 и 80. Сейчас за ним нет ресурсов.';
+
+  @override
+  String get frontDisableBlocked =>
+      'За общим портом ещё работают ресурсы. Сначала переведите их на отдельные порты.';
+
+  @override
+  String get frontDrift =>
+      'Общий порт отличается от того, что настроило приложение: его файлы, служба или маршруты изменены на сервере.';
+
+  @override
+  String get frontInactive => 'Служба общего порта (HAProxy) не работает.';
+
+  @override
+  String get frontStateFailed => 'Не удалось прочитать состояние общего порта.';
+
+  @override
+  String get frontGroupBusy =>
+      'Порт 443 на этом IP занят чужой службой: общий порт его не использует.';
+
+  @override
+  String frontGroupDirect(String names) {
+    return '$names занимает 443 на этом IP напрямую. Перенести его за общий порт можно из его карточки.';
+  }
+
+  @override
+  String get frontGroupMissing => 'Этого IP больше нет на сервере.';
+
+  @override
+  String get frontGroupEmpty =>
+      'Ресурсов нет: подключения принимаются и закрываются.';
+
+  @override
+  String frontServerNames(String names) {
+    return 'SNI: $names';
+  }
+
+  @override
+  String get frontBackendSilent =>
+      'Не слушает там, куда его направляет общий порт: изменён вне приложения.';
+
+  @override
+  String get frontDefault => 'По умолчанию';
+
+  @override
+  String get frontMakeDefault => 'Сделать по умолчанию';
+
+  @override
+  String get frontDefaultHelp =>
+      'Подключения с незнакомым SNI уходят в ресурс по умолчанию.';
+
+  @override
+  String get frontDetails => 'Технические сведения';
+
+  @override
+  String get frontAcmePort => 'Сертификаты (ACME через порт 80)';
+
+  @override
+  String get frontChoiceShared => 'Общий порт 443';
+
+  @override
+  String frontChoiceSharedHint(String names) {
+    return 'Порт 443 здесь уже занимает $names. Сервер различит их по SNI.';
+  }
+
+  @override
+  String get frontChoiceSeparate => 'Отдельный порт 8443';
+
+  @override
+  String get frontChoiceSeparateHint =>
+      'Клиенты подключаются к 8443, порт 443 остаётся как есть.';
+
+  @override
+  String get frontRecommended => 'Рекомендуется';
+
+  @override
+  String get frontBehind =>
+      'За общим портом: сервер направит подключения к нему по SNI.';
+
+  @override
+  String frontBlockedSni(String name) {
+    return 'Общий порт 443 недоступен: $name использует тот же SNI.';
+  }
+
+  @override
+  String get frontBlockedSniRouted =>
+      'Общий порт 443 недоступен: этот SNI на этом IP уже занят.';
+
+  @override
+  String get frontBlockedForeign =>
+      'Общий порт 443 недоступен: 443 на этом IP занят чужой службой.';
+
+  @override
+  String get frontBlockedNotTls =>
+      'Общий порт 443 недоступен: его могут делить только REALITY, TLS и TrustTunnel.';
+
+  @override
+  String get frontQuicOff =>
+      'За общим портом QUIC выключен: TrustTunnel работает по TCP.';
+
+  @override
+  String get frontMoveWarning =>
+      'У клиентов сменится порт на 443: после сохранения обновите их подписки.';
+
+  @override
+  String get frontJoinTitle => 'Объединить через общий порт?';
+
+  @override
+  String get frontJoinBody =>
+      'Порт 443 этого IP станет общим через HAProxy: сервер направляет подключения по SNI, не расшифровывая их.';
+
+  @override
+  String get frontJoinInstall =>
+      'На сервер установится HAProxy; он также займёт порт 80 для сертификатов.';
+
+  @override
+  String get frontJoinMoves => 'За общий порт переедут';
+
+  @override
+  String frontJoinQuic(String names) {
+    return 'У $names выключится QUIC: TrustTunnel продолжит работать по TCP.';
+  }
+
+  @override
+  String get frontJoinBreak =>
+      'Подключения прервутся на несколько секунд, пока службы перезапускаются.';
+
+  @override
+  String get frontJoinConfirm => 'Объединить';
+
+  @override
+  String get frontConfirmNeeded =>
+      'Порт 443 общий с другим ресурсом: изменение ждёт вашего подтверждения. Сохраните его снова или выберите отдельный порт.';
+
+  @override
+  String get frontHintMove => 'Можно перенести на 443 через общий порт.';
+
+  @override
+  String get frontHintAction => 'Перенести на 443';
+
+  @override
+  String get frontMoved =>
+      'За общим портом этот ресурс больше не слушает там, куда направляются подключения: он изменён вне приложения (в 3x-ui).';
+
+  @override
+  String get frontSniConflict =>
+      'Два ресурса на этом IP используют один SNI. Смените SNI одного из них.';
+
+  @override
+  String get frontAddressMissing => 'IP ресурса нет на сервере.';
+
+  @override
+  String get frontPortBusy => 'Порт 443 занят чужой службой на всех IP.';
+
+  @override
+  String get frontInUse =>
+      'За общим портом ещё работают ресурсы. Сначала переведите их на отдельные порты.';
+
+  @override
+  String get frontMissing => 'На сервере нет общего порта.';
+
+  @override
+  String get frontUnsupported =>
+      'Версия HAProxy на сервере слишком старая для общего порта.';
+
+  @override
+  String get frontPackageFailed => 'Не удалось установить HAProxy.';
+
+  @override
+  String get frontConfigFailed =>
+      'HAProxy не принял настройки общего порта; ничего не изменено.';
+
+  @override
+  String get frontServiceFailed =>
+      'Служба общего порта не запустилась; прежнее состояние восстановлено.';
+
+  @override
+  String get frontRollbackFailed =>
+      'Общий порт не изменился, и прежнее состояние восстановлено не полностью. Проверьте сервер.';
+
+  @override
+  String get frontFailed => 'Не удалось изменить общий порт.';
+
+  @override
+  String get frontPreparing => 'Подготовка общего порта';
+
+  @override
+  String get frontInstalling => 'Установка HAProxy';
+
+  @override
+  String get frontConfiguring => 'Настройка общего порта';
+
+  @override
+  String get frontApplying => 'Перенос ресурсов за общий порт';
+
+  @override
+  String get frontChecking => 'Проверка подключений через общий порт';
 }

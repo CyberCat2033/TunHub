@@ -1,5 +1,6 @@
 import 'egress_strings.dart';
 import 'relay_strings.dart';
+import 'front_strings.dart';
 import '../vpn/vpn_strings.dart';
 import 'package:tunhub_design_system/tunhub_design_system.dart';
 import 'package:tunhub_domain/tunhub_domain.dart';
@@ -287,6 +288,7 @@ String? runnerKnownErrorLabel(AppLocalizations l, String code) =>
     switch (code) {
       final String v when v.startsWith('egress_') => egressIssue(l, v),
       final String v when v.startsWith('relay_') => relayIssue(l, v),
+      final String v when v.startsWith('front_') => frontIssue(l, v),
       'protocol_remove_conflict' => l.uiRemoveProtocolConflict,
       'protocol_remove_unsupported' => l.uiRemoveProtocolUnsupported,
       'protocol_remove_failed' => l.uiRemoveProtocolFailed,
@@ -423,6 +425,11 @@ String runnerEventLabel(AppLocalizations l, String code) =>
       'relay_preparing' => l.relayPreparing,
       'relay_applying' => l.relayApplying,
       'relay_checking' => l.egressChecking,
+      'front_preparing' ||
+      'front_installing' ||
+      'front_configuring' ||
+      'front_applying' ||
+      'front_checking' => frontEvent(l, code)!,
       'ssh_harden_preparing' => l.sshHardenPreparing,
       'ssh_harden_user_created' => l.sshHardenUserCreated,
       'ssh_harden_sudoers_configured' => l.sshHardenSudoersConfigured,

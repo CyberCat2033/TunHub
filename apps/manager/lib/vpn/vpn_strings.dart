@@ -1,6 +1,7 @@
 import '../l10n/app_localizations.dart';
 import 'package:tunhub_domain/tunhub_domain.dart';
 import '../app_strings.dart';
+import '../runner/front_strings.dart';
 import '../ssh/ssh_panel.dart';
 
 String vpnMessage(AppLocalizations l, String code) => switch (code) {
@@ -11,6 +12,8 @@ String vpnMessage(AppLocalizations l, String code) => switch (code) {
     final issue? => sshIssueLabel(l, issue),
     null => l.vpnConnection,
   },
+  final String v when v.startsWith('front_') =>
+    frontEvent(l, v) ?? frontIssue(l, v),
   'vpn_not_connected' => l.vpnNotConnected,
   'vpn_observing' => l.operationObserving,
   'vpn_applying' => l.vpnApplying,

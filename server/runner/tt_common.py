@@ -14,7 +14,7 @@ import subprocess
 
 from sysutil import open_lock, port_available, run as sysutil_run, MAX_OUTPUT
 from panel import atomic_file
-from vless import VlessError, canonical, digest
+from vless import VlessError, canonical, digest, payload_revision
 from tt_tomli_parser import loads as toml_loads
 
 ROOT = Path('/etc/tunhub-components/trusttunnel')
