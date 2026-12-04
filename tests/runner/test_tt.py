@@ -405,6 +405,48 @@ class CertificateTimerTests(unittest.TestCase):
             self.assertEqual((self.units / 'tunhub-tt-certificates.service').read_bytes(), data)
 
 
+class VerifyServiceTests(unittest.TestCase):
+    def test_private_ca_without_strict_extensions_is_accepted(self):
+        # Python 3.13+ (Ubuntu 26.04) is strict by default; a private CA with
+        # a bare basicConstraints passed `openssl verify` at import and must
+        # not fail the restart check. Strict is forced here for older Pythons.
+        import hashlib, ssl, subprocess, threading
+        with tempfile.TemporaryDirectory() as directory:
+            d = Path(directory)
+            (d / 'ca.cnf').write_text('[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n'
+                                      '[dn]\nCN=Test CA\n[ext]\nbasicConstraints=CA:TRUE\n')
+            (d / 'leaf.cnf').write_text('[ext]\nsubjectAltName=DNS:tt.example\nextendedKeyUsage=serverAuth\n')
+            ec = ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes']
+            for args in (['req', '-x509', *ec, '-keyout', 'ca.key', '-out', 'ca.pem', '-days', '2', '-config', 'ca.cnf'],
+                         ['req', '-new', *ec, '-keyout', 'leaf.key', '-out', 'leaf.csr', '-subj', '/CN=tt.example'],
+                         ['x509', '-req', '-in', 'leaf.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-CAcreateserial',
+                          '-out', 'leaf.pem', '-days', '2', '-extfile', 'leaf.cnf', '-extensions', 'ext']):
+                subprocess.run(['openssl', *args], cwd=directory, check=True, capture_output=True, timeout=30)
+            server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server.load_cert_chain(str(d / 'leaf.pem'), str(d / 'leaf.key'))
+            listener = socket.socket(); listener.bind(('127.0.0.1', 0)); listener.listen(4)
+            self.addCleanup(listener.close)
+
+            def serve():
+                while True:
+                    try: conn, _ = listener.accept()
+                    except OSError: return
+                    try: server.wrap_socket(conn, server_side=True).close()
+                    except (OSError, ssl.SSLError): conn.close()
+            threading.Thread(target=serve, daemon=True).start()
+            original = ssl.create_default_context
+
+            def strict_default(*args, **kwargs):
+                context = original(cafile=str(d / 'ca.pem'))
+                context.verify_flags |= ssl.VERIFY_X509_STRICT
+                return context
+            der = ssl.PEM_cert_to_DER_cert((d / 'leaf.pem').read_text())
+            with patch.object(cert, 'active', return_value=True), \
+                    patch.object(cert.ssl, 'create_default_context', strict_default):
+                cert.verify_service('tt.service', '127.0.0.1', listener.getsockname()[1], 'tt.example',
+                                    hashlib.sha256(der).hexdigest())
+
+
 class CertificateGenerationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)

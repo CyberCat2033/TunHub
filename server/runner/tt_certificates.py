@@ -347,6 +347,11 @@ def verify_service(unit, host, port, name, fingerprint):
         try:
             if active(unit):
                 context = ssl.create_default_context()
+                # Python 3.13+ turns strict X.509 checks on by default and
+                # refuses a private CA without critical basicConstraints or
+                # key identifiers that `openssl verify` accepted at import.
+                # The fingerprint below is what this check is about.
+                context.verify_flags &= ~ssl.VERIFY_X509_STRICT
                 context.set_alpn_protocols(['h2'])
                 with socket.create_connection((host, port), timeout=2) as sock:
                     with context.wrap_socket(sock, server_hostname=name) as tls:
