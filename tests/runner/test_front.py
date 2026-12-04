@@ -536,6 +536,21 @@ class JobTests(FrontTestCase):
         state = self.state()
         self.assertEqual((state['issues'], state['pending'], sorted(front.load()['bound']['tls'])), ([], [], sorted([A, B])))
 
+    def test_config_drift_compares_the_files_with_what_was_written(self):
+        self.found = [A]
+        self.apply('a', payload())
+        self.assertEqual(front.observed(front.load()), front.observed(dict(front.load(), written='other')))
+        # A later runner rendering differently: the untouched files are no hand edit.
+        rendered = front.render
+        self.mock(front, 'render', lambda state, root=None: {
+            path: data.replace(b'timeout client 1h', b'timeout client 3h') for path, data in rendered(state, root).items()})
+        self.assertEqual(self.state()['issues'], [])
+        front.STUB.write_bytes(front.STUB.read_bytes() + b'x')  # A hand edit.
+        self.assertEqual(self.state()['issues'], ['config'])
+        self.apply('b', payload())  # The next apply writes the new render and its digest.
+        self.assertEqual(self.state()['issues'], [])
+        self.assertIn('timeout client 3h', front.CONFIG.read_text())
+
     def test_state_before_any_front_reports_foreign_listeners(self):
         self.system.foreign = [(A, 443, 'nginx'), ('::', 80, 'haproxy')]
         state = self.state()

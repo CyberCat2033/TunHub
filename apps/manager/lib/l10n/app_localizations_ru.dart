@@ -2426,6 +2426,10 @@ class AppLocalizationsRu extends AppLocalizations {
   String get ttCertbotInstall => 'Установить Certbot и необходимые зависимости';
 
   @override
+  String get ttAcmeThroughFront =>
+      'Проверка Let\'s Encrypt пройдёт через общий порт на порту 80.';
+
+  @override
   String get ttPreserveUsers =>
       'Существующие пользователи, пароли и незатронутые поля конфигурации сохраняются.';
 

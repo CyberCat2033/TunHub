@@ -469,6 +469,22 @@ void main() {
       // Without a port the inbound's place is a high one too.
       const portless = RealityCheckInbound(stream: stream, resource: 'r');
       expect(portless.at(RealityCheckPort.inbound).resource, '');
+      // The form's address stays at either place: the device dials it.
+      const placed = RealityCheckInbound(port: 443, address: '203.0.113.7');
+      expect(placed.at(RealityCheckPort.high).address, '203.0.113.7');
+    });
+
+    test('only an IP address of the form is dialed', () {
+      for (final (host, address) in [
+        ('203.0.113.7', '203.0.113.7'),
+        ('2001:db8::7', '2001:db8::7'),
+        ('vpn.example.com', ''),
+        ('0.0.0.0', ''),
+        ('::', ''),
+        ('', ''),
+      ]) {
+        expect(RealityCheckInbound.ipAddress(host), address, reason: host);
+      }
     });
 
     test('the form port goes to the check; ports and step are saved', () async {

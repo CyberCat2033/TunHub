@@ -2421,6 +2421,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Install Certbot and its required dependencies';
 
   @override
+  String get ttAcmeThroughFront =>
+      'The Let\'s Encrypt check goes through the shared port on port 80.';
+
+  @override
   String get ttPreserveUsers =>
       'Existing users, passwords and untouched configuration fields are preserved.';
 

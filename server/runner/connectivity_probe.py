@@ -244,11 +244,19 @@ def target_request(payload):
     """{protocol, panel, target, sni} and optionally the port of the future
     inbound (v104+); Target is the SNI with a port. Since v111 also the
     transport of the edited inbound (stream) and, for a saved one, its
-    resource and workspace: the check may then lend that inbound its port."""
+    resource and workspace: the check may then lend that inbound its port.
+    Since v118 the address of the form (address), which the device dials."""
     if (type(payload) is not dict
-            or set(payload) - {'port', 'stream', 'resource', 'workspace'} != {'protocol', 'panel', 'target', 'sni'}
+            or set(payload) - {'port', 'stream', 'resource', 'workspace', 'address'} != {'protocol', 'panel', 'target', 'sni'}
             or payload['protocol'] != 'reality_target'):
         raise ProbeError('probe_invalid')
+    if 'address' in payload:
+        try:
+            if type(payload['address']) is not str or len(payload['address']) > 45:
+                raise ValueError
+            ipaddress.ip_address(payload['address'])
+        except ValueError:
+            raise ProbeError('probe_invalid') from None
     if 'port' in payload and (type(payload['port']) is not int or not 1 <= payload['port'] <= 65535):
         raise ProbeError('probe_invalid')
     sni, target = payload['sni'], payload['target']
@@ -327,9 +335,9 @@ def front_route(payload):
     """Where a check of 443 goes through the TLS front: {address} or, for the
     SNI of a route of that group, {address, src}; None without a front.
 
-    The address is the one the device reached SSH on (the app dials the
-    server's host), else the edited resource's group, else the first IPv4
-    the front holds. A route limited to the device needs its address: when
+    The address is the form's (the device dials it), else the one the device
+    reached SSH on (the app dials the server's host), else the edited
+    resource's group, else the first IPv4 the front holds. A route limited to the device needs its address: when
     the session names none (or another family), the check is refused
     (probe_device_unknown) instead of taking every client of that SNI."""
     import front
@@ -344,7 +352,10 @@ def front_route(payload):
         return None
     peer = ssh_peer()
     own = front.backends(state).get(payload.get('resource'))
-    if peer is not None and peer[1] in bound:
+    wanted = str(ipaddress.ip_address(payload['address'])) if 'address' in payload else None
+    if wanted in bound:
+        address = wanted
+    elif peer is not None and peer[1] in bound:
         address = peer[1]
     elif own is not None and own[0] in bound:
         address = own[0]

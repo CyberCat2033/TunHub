@@ -73,6 +73,7 @@ ROOT = Path('/etc/tunhub-front')
 CONFIG = ROOT / 'haproxy.cfg'
 MAPS = ROOT / 'maps'
 STUB = ROOT / 'stub.http'
+SLOT_MARKER = '\nbackend tunhub_p0\n'
 UNIT_NAME = 'tunhub-front.service'
 UNIT = Path('/etc/systemd/system') / UNIT_NAME
 SOCKET = Path('/run/tunhub-front/admin.sock')
@@ -186,8 +187,15 @@ def save(state):
 
 
 def observed(state):
-    """The hash the app echoes: everything but the short-lived runtime routes."""
-    return digest(None if state is None else {k: v for k, v in state.items() if k != 'runtime'})
+    """The hash the app echoes: everything but the short-lived runtime routes
+    and the digest of the written files."""
+    return digest(None if state is None else {k: v for k, v in state.items() if k not in ('runtime', 'written')})
+
+
+def written(config, stub, unit):
+    """Digest of the files a hand edit is looked for in. The slot backends at
+    the end of the config follow the runtime routes and are left out."""
+    return digest(dict(config=config.split(SLOT_MARKER)[0], stub=stub, unit=unit))
 
 
 # ------------------------------------------------------------------ payload
@@ -876,9 +884,13 @@ def install_state(new, job_id, unit_changed=None):
     state['runtime'] = [e for e in (old or {}).get('runtime', [])
                         if e['address'] in state['bound']['tls'] and e['expires'] > time.time()]
     validate(state, job_id)
-    if write_files(render(state)) and unit_changed is not None:
+    files = render(state)
+    if write_files(files) and unit_changed is not None:
         unit_changed()
     check_config(CONFIG)
+    # What was written, not what a later runner would render: an update that
+    # renders differently is no hand edit.
+    state['written'] = written(files[CONFIG].decode(), STUB_TEXT.decode(), UNIT_TEXT)
     save(state)
 
 
@@ -986,16 +998,12 @@ def public(store=None):
 
 
 def edited(state):
-    """The front's files differ from what the runner wrote for ``state``
-    (a hand edit). The slot backends at the end of the config follow the
-    runtime routes and are not compared."""
-    files = render(state)
-    config = files.pop(ROOT / 'haproxy.cfg').decode()
-    actual = _read(CONFIG)
-    marker = '\nbackend tunhub_p0\n'
-    if actual is None or actual.split(marker)[0] != config.split(marker)[0]:
+    """The front's files differ from what the runner last wrote for ``state``
+    (a hand edit), by the digest saved with it."""
+    config, stub, unit = _read(CONFIG), _read(STUB), _read(UNIT)
+    if config is None or stub is None or unit is None:
         return True
-    return _read(STUB) != STUB_TEXT.decode() or _read(UNIT) != UNIT_TEXT
+    return written(config, stub, unit) != state.get('written')
 
 
 def problems(state, active, current):

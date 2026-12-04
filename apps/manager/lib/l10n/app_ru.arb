@@ -855,6 +855,7 @@
   "ttDnsChecked": "DNS совпадает с выбранными IP",
   "ttCertbotPresent": "Установленный Certbot",
   "ttCertbotInstall": "Установить Certbot и необходимые зависимости",
+  "ttAcmeThroughFront": "Проверка Let's Encrypt пройдёт через общий порт на порту 80.",
   "ttPreserveUsers": "Существующие пользователи, пароли и незатронутые поля конфигурации сохраняются.",
   "ttKeepCertificate": "Оставить существующий сертификат",
   "ttChooseCertificate": "Выберите сертификат",

@@ -149,6 +149,7 @@ class InboundsPanelState extends State<InboundsPanel> {
             stream: inbound?.stream ?? const {},
             resource: inbound?.resource ?? '',
             workspace: controller.workspace.resourceWorkspaceId(serverId),
+            address: inbound?.address ?? '',
             cancellation: cancellation,
             onStage: onStage,
           );
@@ -1377,6 +1378,7 @@ class _InboundFormState extends State<InboundForm> {
           saved['deleted'] != true &&
           saved['security'] == 'reality' &&
           saved['port'] == port,
+      address: RealityCheckInbound.ipAddress(endpoint),
     );
   }
 
@@ -1786,19 +1788,22 @@ class _InboundFormState extends State<InboundForm> {
     );
   }
 
+  /// Where the inbound will be reached: its listen address when it names
+  /// one, else its saved endpoint, else the server's host.
+  String get endpoint {
+    final listen = fields['listen']!.text.trim();
+    final defaultHost =
+        (spec['endpoint'] as String? ?? '').trim().isNotEmpty &&
+            !['0.0.0.0', '::'].contains(spec['endpoint'])
+        ? (spec['endpoint'] as String).trim()
+        : widget.defaultEndpoint.trim();
+    return !['0.0.0.0', '::', ''].contains(listen) ? listen : defaultHost;
+  }
+
   void _save() {
     final tls = spec['security'] == 'tls';
     try {
       final port = int.tryParse(fields['port']!.text.trim());
-      final listen = fields['listen']!.text.trim();
-      final defaultHost =
-          (spec['endpoint'] as String? ?? '').trim().isNotEmpty &&
-              !['0.0.0.0', '::'].contains(spec['endpoint'])
-          ? (spec['endpoint'] as String).trim()
-          : widget.defaultEndpoint.trim();
-      final endpoint = !['0.0.0.0', '::', ''].contains(listen)
-          ? listen
-          : defaultHost;
       final values = <String, Object?>{
         ...spec,
         for (final e in fields.entries)

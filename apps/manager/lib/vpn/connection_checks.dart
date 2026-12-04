@@ -721,6 +721,11 @@ class ConnectionChecks extends ChangeNotifier {
     /// [port] itself, the server lends it for the check (runner v111).
     String resource = '',
     String workspace = '',
+
+    /// The IP address of the form: the device dials it instead of
+    /// [endpoint], and on the shared port 443 the server routes the check
+    /// there (runner v118).
+    String address = '',
     CancellationToken? cancellation,
 
     /// 0 creating the temporary inbound, 1 traffic through it on the port
@@ -766,6 +771,7 @@ class ConnectionChecks extends ChangeNotifier {
               },
             },
             if (stream.isNotEmpty) 'stream': stream,
+            if (address.isNotEmpty) 'address': address,
           }),
         }),
         token,
@@ -784,7 +790,7 @@ class ConnectionChecks extends ChangeNotifier {
         name: 'reality-target-check',
         spec: {
           ...Map<String, Object?>.from(observation['spec'] as Map),
-          'endpoint': endpoint,
+          'endpoint': address.isNotEmpty ? address : endpoint,
         },
         observation: observation,
         uuid: client['uuid'] as String,

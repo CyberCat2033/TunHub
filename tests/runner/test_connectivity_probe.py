@@ -531,6 +531,26 @@ class FrontTargetProbeTests(unittest.TestCase):
         self.assertEqual(self.front.sweep(), self.front.SLOTS)
         self.assertEqual(self.runtime(), [])
 
+    def test_the_form_address_is_taken_before_the_ssh_one(self):
+        B = '2001:db8::5'
+        state = self.front.load()
+        state['bound']['tls'].append(B)
+        state['groups'].append(dict(address=B, default=None, routes=[]))
+        self.front.save(state)
+        route = probe.front_route
+        self.assertEqual(route(dict(port=443, sni='alpha.example', address='2001:DB8:0::5')), dict(address=B))
+        # An address the front does not hold: the device's SSH address, as before.
+        self.assertEqual(route(dict(port=443, sni='alpha.example', address='198.51.100.7')), dict(address=self.A))
+        self.assertEqual(route(dict(port=443, sni='alpha.example')), dict(address=self.A))
+        for bad in ('host.example', 7, '1.2.3.4.5'):
+            with self.subTest(address=bad):
+                self.assertEqual(self.store.request(self.request(port=443, address=bad))['code'], 'probe_invalid')
+        result = self.store.request(self.request(port=443, address=B))
+        self.assertEqual(result['code'], 'ok', result)
+        self.assertEqual(result['connectionProbe']['observation']['spec']['endpoint'], B)
+        self.assertEqual(self.runtime()[0]['address'], B)
+        self.assertTrue(probe.end(self.store, 'e' * 32)['closed'])
+
     def test_other_ports_keep_the_old_path(self):
         with patch.object(probe, 'port_available', return_value=True):
             result = self.store.request(self.request(port=8443))

@@ -24,6 +24,9 @@ class CertificateTransport extends FakeRunnerTransport {
   final removed = <String>[];
   String planCode = 'ok';
 
+  /// The ACME challenge goes through the shared front's port 80.
+  bool acmeFront = false;
+
   /// How a removal job ends; only a succeeded one removes the certificate.
   String removal = 'succeeded';
 
@@ -51,8 +54,10 @@ class CertificateTransport extends FakeRunnerTransport {
                 'fingerprint': 'f' * 64,
                 if (planned!['remove'] == true)
                   'remove': true
-                else
+                else ...{
                   'dns': {'addresses': planned!['expectedIps']},
+                  if (acmeFront) 'acmeFront': true,
+                },
               }
             : {'certificates': certificates, 'candidates': <Object?>[]},
       });
@@ -175,11 +180,17 @@ void main() {
         expect(remote.submissions, 0);
         expect(find.text(l.ttDnsMismatch), findsOneWidget);
         remote.planCode = 'ok';
+        remote.acmeFront = language == 'ru';
         await tester.tap(
           find.descendant(of: dialog, matching: find.text(l.uiCheck)),
         );
         await tester.pumpAndSettle();
         expect(remote.submissions, 0);
+        // The challenge through the shared port 80 is named in the plan.
+        expect(
+          find.text(l.ttAcmeThroughFront),
+          language == 'ru' ? findsOneWidget : findsNothing,
+        );
         await tester.tap(
           find.descendant(of: dialog, matching: find.text(l.uiApply)),
         );

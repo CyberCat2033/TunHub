@@ -894,6 +894,7 @@
   "ttDnsChecked": "DNS matches the selected IPs",
   "ttCertbotPresent": "Installed Certbot",
   "ttCertbotInstall": "Install Certbot and its required dependencies",
+  "ttAcmeThroughFront": "The Let's Encrypt check goes through the shared port on port 80.",
   "ttPreserveUsers": "Existing users, passwords and untouched configuration fields are preserved.",
   "ttKeepCertificate": "Keep existing certificate",
   "ttChooseCertificate": "Select certificate",

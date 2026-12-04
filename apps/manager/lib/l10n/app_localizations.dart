@@ -4304,6 +4304,12 @@ abstract class AppLocalizations {
   /// **'Install Certbot and its required dependencies'**
   String get ttCertbotInstall;
 
+  /// No description provided for @ttAcmeThroughFront.
+  ///
+  /// In en, this message translates to:
+  /// **'The Let\'s Encrypt check goes through the shared port on port 80.'**
+  String get ttAcmeThroughFront;
+
   /// No description provided for @ttPreserveUsers.
   ///
   /// In en, this message translates to:

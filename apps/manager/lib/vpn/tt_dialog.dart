@@ -83,6 +83,7 @@ mixin TtPlannedState<T extends StatefulWidget> on State<T> {
             if (package['version'] case final Object version) '$version',
           ].join(': '),
         ),
+      if (preview!.fields['acmeFront'] == true) Text(l.ttAcmeThroughFront),
       if (preview!.fields['preserveUsers'] == true) Text(l.ttPreserveUsers),
     ],
   ];

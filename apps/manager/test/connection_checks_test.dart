@@ -517,6 +517,24 @@ void main() {
       }
     });
 
+    test('the form address is sent and dialed instead of the host', () async {
+      final store = f.MemoryVpn(), probe = Probe(), r = TargetRemote(store);
+      final c = create(store, r, probe, 'one');
+      addTearDown(c.dispose);
+      await c.load();
+      await c.connections.checkRealityTarget(
+        serverId: 'one',
+        panelId: f.panel,
+        endpoint: '203.0.113.10',
+        target: 'alpha.example:443',
+        sni: 'alpha.example',
+        port: 443,
+        address: '203.0.113.7',
+      );
+      expect(r.payload?['address'], '203.0.113.7');
+      expect(probe.proxies.whereType<Map>().first['server'], '203.0.113.7');
+    });
+
     test('an invalid form port is not sent', () async {
       final store = f.MemoryVpn(), r = TargetRemote(store);
       final c = create(store, r, Probe(), 'one');
