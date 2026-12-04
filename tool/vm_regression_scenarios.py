@@ -3433,7 +3433,8 @@ def tls_front_probe(ctx, vm, mutation=None):
     is limited to the device's address (read from SSH_CONNECTION): the device
     reaches the check, a connection from another address of the guest the
     working inbound. Without the device's address the working SNI is
-    refused. The route goes with the lease, at the lease's expiry (watchdog)
+    refused. The form's address (B, not the SSH one) takes the route there;
+    one the front does not hold is refused and leaves nothing behind. The route goes with the lease, at the lease's expiry (watchdog)
     and, as a backstop, by the daemon's sweep.
 
     The device here is the guest's address A: Mihomo reaches the front
@@ -3452,10 +3453,12 @@ def tls_front_probe(ctx, vm, mutation=None):
                '[ -e /etc/apt/sources.disabled/sources.list ] && mv /etc/apt/sources.disabled/sources.list /etc/apt/; true')
         device = remote("ip -o -4 route show default | awk '{print $5; exit}'").stdout.decode().strip()
         other = remote("ip -4 -o route get 10.0.2.2 | sed -n 's/.* src \\([0-9.]*\\).*/\\1/p'").stdout.decode().strip()
-        remote('ip addr add %s/32 dev %s' % (FRONT_A, device))
+        remote('ip addr add %s/32 dev %s && ip addr add %s/32 dev %s' % (FRONT_A, device, FRONT_B, device))
         remote("grep -q ' vless.test$' /etc/hosts || echo '10.0.2.2 vless.test' >> /etc/hosts; "
                "grep -q ' p.vless.test$' /etc/hosts || echo '10.0.2.2 p.vless.test' >> /etc/hosts")
         proc, local = _ssh_tunnel(FRONT_A)
+        tunnels.append(proc)
+        proc, local_b = _ssh_tunnel(FRONT_B)
         tunnels.append(proc)
         raw = next(s for s in meta['vless_specs'] if s['id'] == VLESS_RAW_ID)
 
@@ -3491,10 +3494,12 @@ def tls_front_probe(ctx, vm, mutation=None):
             except ValueError:
                 return dict(code='rpc_unparsable')
 
-        def begin(lease, sni, peer=FRONT_A):
-            return rpc_as(dict(version=1, action='probe_begin', id=lease, payload=json.dumps(dict(
-                protocol='reality_target', panel=PANEL_ID, target='%s:29443' % sni, sni=sni, port=443,
-                resource=FRONT_V1, workspace=WORKSPACE))), peer)
+        def begin(lease, sni, peer=FRONT_A, address=None):
+            payload = dict(protocol='reality_target', panel=PANEL_ID, target='%s:29443' % sni, sni=sni, port=443,
+                           resource=FRONT_V1, workspace=WORKSPACE)
+            if address is not None:
+                payload['address'] = address
+            return rpc_as(dict(version=1, action='probe_begin', id=lease, payload=json.dumps(payload)), peer)
 
         def runtime():
             return _front(ctx).get('runtime')
@@ -3509,13 +3514,13 @@ def tls_front_probe(ctx, vm, mutation=None):
                     counts[fields[0]] = int(fields[7] or 0)
             return counts
 
-        def check_probe(access, label):
+        def check_probe(access, label, address=FRONT_A, through=None):
             observed = access['observation']
             ctx.check((observed['spec']['endpoint'], observed['spec']['port'], observed['spec']['externalPort'])
-                      == (FRONT_A, 443, 443), label + '_observation_names_443')
-            # As the app dials it: the server's address on 443 (here A's tunnel).
+                      == (address, 443, 443), label + '_observation_names_443')
+            # As the app dials it: the server's address on 443 (here that address's tunnel).
             probe_spec = dict(raw, id=observed['id'], name='REALITY target check', port=443, endpoint='127.0.0.1',
-                              externalPort=local, target=observed['spec']['target'], sni=observed['spec']['sni'])
+                              externalPort=through or local, target=observed['spec']['target'], sni=observed['spec']['sni'])
             probe_ws = _probe_workspace(probe_spec, dict(observed, workspaceId=WORKSPACE, spec=probe_spec), access['user'])
             tcp, _ = lib.check_proxy_traffic(probe_ws, access['user']['id'], probe_spec['id'], ca_crt,
                                              lib.fixture('mihomo'), ctx.run_dir / ('mihomo-' + ctx.name) / label,
@@ -3630,7 +3635,27 @@ def tls_front_probe(ctx, vm, mutation=None):
             ctx.check(runtime() == [] and _panel_rows(version, 'TunHub:probe:') == [], 'unknown_device_changes_nothing')
             ctx.rpc(dict(version=1, action='probe_end', id=lease))
 
-            # 4. Expiry: the lease's watchdog removes the route with the inbound.
+            # 4. The form's address B (the SSH session names A): the route goes to B.
+            lease = secrets.token_hex(16)
+            response = begin(lease, 'p.vless.test', address=FRONT_B)
+            ctx.check(response.get('code') == 'ok', 'form_address_begin_ok')
+            if response.get('code') == 'ok':
+                entry = (runtime() or [{}])[0]
+                ctx.check((entry.get('address'), entry.get('sni')) == (FRONT_B, 'p.vless.test') and 'src' not in entry,
+                          'form_address_route')
+                check_probe(response['connectionProbe'], 'form_address', FRONT_B, local_b)
+            end = ctx.rpc(dict(version=1, action='probe_end', id=lease))
+            ctx.check(end.get('code') == 'ok' and runtime() == [] and _panel_rows(version, 'TunHub:probe:') == []
+                      and not _front(ctx).get('drift'), 'form_address_route_removed')
+            # An address the front does not hold: refused, nothing left behind.
+            lease = secrets.token_hex(16)
+            response = begin(lease, 'p.vless.test', address='203.0.113.50')
+            ctx.check(response.get('code') == 'probe_address_unavailable', 'unheld_address_refused')
+            ctx.check(runtime() == [] and _panel_rows(version, 'TunHub:probe:') == [] and not _front(ctx).get('drift'),
+                      'unheld_address_changes_nothing')
+            ctx.rpc(dict(version=1, action='probe_end', id=lease))
+
+            # 5. Expiry: the lease's watchdog removes the route with the inbound.
             lease = secrets.token_hex(16)
             response = begin(lease, 'p.vless.test')
             ctx.check(response.get('code') == 'ok' and len(runtime() or []) == 1, 'expiry_begin_ok')
@@ -3964,7 +3989,7 @@ def _vless_entry(ctx, rid):
                  if r.get('id') == rid), {})
 
 
-def _panel_rows(version, expression):
+def _panel_eval(version, expression):
     """``expression`` over the panel's inbound list ``rows`` (and ``vless``)."""
     return json.loads(python(f"""import sys, json, copy, uuid
 from pathlib import Path
@@ -4047,7 +4072,7 @@ def tls_front_adopted(ctx, vm, mutation=None):
         names = iter('Imported %d' % n for n in range(1, 20))
 
         def row():
-            return _panel_rows(version, 'next(([r["listen"], r["port"]] for r in rows if r["id"] == %d), None)' % xid)
+            return _panel_eval(version, 'next(([r["listen"], r["port"]] for r in rows if r["id"] == %d), None)' % xid)
 
         def confirmed(label, others=()):
             mine = _vless_entry(ctx, FRONT_X)
@@ -4225,6 +4250,10 @@ def tls_front_drift(ctx, vm, mutation=None):
             _tt_apply(ctx, dict(_tt_payload(USERS), resources=[endpoint]), 'tt_direct')
             _vless_job(ctx, meta, [v1], 'merged')
             ctx.check(active('tunhub-front') and not _front(ctx).get('drift'), 'front_clean')
+            # An apply that changes nothing: the digest saved at the write matches the files.
+            _front_apply(ctx, 'unchanged', _front_groups(ctx), acme=_front(ctx).get('acmePort', 0))
+            state = _front(ctx)
+            ctx.check(state.get('issues') == [] and not state.get('drift'), 'unchanged_apply_no_issues')
             remote("sed -i '1i # hand edit' /etc/tunhub-front/haproxy.cfg")
             _, after = repair('config', ['config'])
             ctx.check(remote("grep -c '# hand edit' /etc/tunhub-front/haproxy.cfg", check=False).stdout.strip() == b'0',
