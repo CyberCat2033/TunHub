@@ -12,7 +12,7 @@ import socket
 from sysutil import create_key, key_valid, listeners_overlap
 from components import installed, usable
 from panel import atomic_file, restore_backup
-from tt_common import (ROOT, TtError, active, address, at_least_one, available, canonical, digest, foreign, forward_protocol,
+from tt_common import (ROOT, TtError, active, address, at_least_one, available, canonical, digest, payload_revision, foreign, forward_protocol,
     domain, file_lock, hash_file, identifier, ip, lock, mkdir, read, run, safe_path, split_address,
     own_names, toml_bytes, toml_loads)
 from tt_contract import SCHEMA
@@ -87,11 +87,35 @@ def prerequisites():
 PROBE_CODES = dict(auth_failure_status_code=405, non_connect_auth_failure_status_code=404)
 
 
+def shareable(store):
+    """Whether 443 can be shared through the TLS front: the front exists,
+    or a TLS resource of ours (VLESS REALITY/TLS, TrustTunnel) holds 443.
+    The app then offers the shared port, not a silent 8443."""
+    import front
+    try:
+        if front.load() is not None:
+            return True
+    except Exception:
+        return False
+    if store is None:
+        return False
+    rows = [(r, 'tt') for r in store.db.execute('SELECT data FROM tt_resources')]
+    rows += [(r, 'vless') for r in store.db.execute('SELECT data FROM vless_resources')]
+    for row, kind in rows:
+        spec = json.loads(row['data']).get('spec') or {}
+        if spec.get('enabled') and not spec.get('deleted') and spec.get('port') == 443 and (
+                kind == 'tt' or spec.get('security') in ('reality', 'tls')):
+            return True
+    return False
+
+
 def defaults(store):
     prerequisites()
     # HTTP/2 is the default. A busy wildcard bind can still be free on the
     # specific address selected in the editor; preflight checks that binding.
-    port = next((p for p in (443, 8443) if available('0.0.0.0', p)), 443)
+    # 443 held by the front or by our own TLS resource stays 443: the editor
+    # offers the shared port (front_join plans it on save).
+    port = next((p for p in (443, 8443) if available('0.0.0.0', p) or p == 443 and shareable(store)), 443)
     return dict(id=secrets.token_hex(16), name='TrustTunnel', enabled=True, deleted=False,
         listen='0.0.0.0', endpoint='', port=port, externalPort=port, domain='',
         certificateId='', quic=False, ipv6=False, allowPrivate=False,
@@ -114,7 +138,18 @@ def check_socks(value):
         raise TtError('tt_socks_failed')
 
 
-def desired(p, spec, old, preview=False):
+def bound(spec, placed=None):
+    """(address, port, quic) the endpoint listens on: its spec, or behind the
+    shared TLS front 127.0.0.1:<placed> over TCP only (tt_front)."""
+    return ('127.0.0.1', placed, False) if placed else (spec['listen'], spec['port'], spec['quic'])
+
+
+def listens(saved):
+    """bound() of a saved record (``placed``: behind the front)."""
+    return bound(saved['spec'], saved.get('placed'))
+
+
+def desired(p, spec, old, preview=False, placed=None):
     # A preview before bootstrap (or over a crash-truncated key, which the
     # first job step recreates or refuses) validates with a zero key.
     key = read(KEY) if key_valid(KEY) else bytes(32) if preview else None
@@ -127,7 +162,8 @@ def desired(p, spec, old, preview=False):
         password = base64.urlsafe_b64encode(hmac.new(key, label.encode(), hashlib.sha256).digest()).decode().rstrip('=')
         clients.append(dict(id=user['id'], enabled=user['enabled'], username=user['login'], password=password))
     base = ROOT / spec['id']
-    vpn = dict(listen_address=address(spec['listen'], spec['port']),
+    host, port, quic = bound(spec, placed)
+    vpn = dict(listen_address=address(host, port),
         ipv6_available=spec['ipv6'], allow_private_network_connections=spec['allowPrivate'],
         tls_handshake_timeout_secs=10, client_listener_timeout_secs=600,
         connection_establishment_timeout_secs=30, tcp_connections_timeout_secs=604800,
@@ -143,7 +179,7 @@ def desired(p, spec, old, preview=False):
         vpn['metrics'] = _wanted_metrics(spec['id'], spec)
     from client_egress import effective_forward
     effective_forward(vpn)
-    if spec['quic']: vpn['listen_protocols']['quic'] = {}
+    if quic: vpn['listen_protocols']['quic'] = {}
     cert, keypath, cr = certificates.certificate_paths(spec['certificateId'])
     if spec['enabled']:
         if cr['domain'] != spec['domain']:
@@ -159,7 +195,9 @@ def desired(p, spec, old, preview=False):
         '[Install]\nWantedBy=multi-user.target\n').encode()
     data = [toml_bytes(vpn), toml_bytes(hosts), toml_bytes(creds), service]
     saved = dict(workspaceId=p['workspaceId'], spec=spec, clients=clients, keyId=key_id,
-        revision=digest(p), hashes=[hashlib.sha256(b).hexdigest() for b in data])
+        revision=payload_revision(p), hashes=[hashlib.sha256(b).hexdigest() for b in data])
+    if placed:
+        saved['placed'] = placed
     return saved, data
 
 
@@ -180,7 +218,8 @@ def confirmed(saved, probe=True):
     if enabled and probe:
         try:
             cert, key, cr = certificates.certificate_paths(r['certificateId'])
-            certificates.verify_service(unit_for(r['id']), r['listen'], r['port'], r['domain'], cr['fingerprint'])
+            host, port, _ = listens(saved)
+            certificates.verify_service(unit_for(r['id']), host, port, r['domain'], cr['fingerprint'])
         except (TtError, OSError): return False
     return True
 
@@ -193,6 +232,11 @@ def preflight(store, p):
     ids = {r['id'] for r in p['resources']}
     if any(r['workspaceId'] == p['workspaceId'] and rid not in ids for rid, r in saved.items()):
         raise TtError('tt_conflict')
+    import tt_front
+    shared = tt_front.plan(store, p, saved)
+    if shared and shared['required'] and 'front' not in p:
+        raise TtError('tt_port_busy')  # A device that does not know the shared port.
+    placed = shared['placed'] if shared else {}
     ports = []
     certs = {}
     for r in p['resources']:
@@ -205,22 +249,27 @@ def preflight(store, p):
             if old['workspaceId'] != p['workspaceId'] or not intact(old): raise TtError('tt_conflict')
         elif current_hashes(r['id']) != [None]*4: raise TtError('tt_conflict')
         if r['deleted']: continue
-        desired(p, r, old, preview=True)
+        desired(p, r, old, preview=True, placed=placed.get(r['id']))
         cr = certificates.record(r['certificateId'])
         certs[cr['id']] = cr['pairHash']
         if r['enabled']:
-            for host, port in ports:
-                if port == r['port'] and listeners_overlap(host, r['listen']):
+            listen, port, quic = bound(r, placed.get(r['id']))
+            for host, other in ports:
+                if other == port and listeners_overlap(host, listen):
                     raise TtError('tt_port_busy')
-            ports.append((r['listen'], r['port']))
+            ports.append((listen, port))
             # The running endpoint frees its own listener when the apply step
             # rebinds it, so 0.0.0.0:443 -> <public IP>:443 is no conflict.
-            holds = old and active(unit_for(r['id'])) and old['spec']['port'] == r['port'] and \
-                listeners_overlap(old['spec']['listen'], r['listen'])
-            if not holds and not available(r['listen'], r['port'], r['quic']): raise TtError('tt_port_busy')
-            if holds and r['quic'] and not old['spec']['quic'] and not available(r['listen'], r['port'], udp_only=True): raise TtError('tt_port_busy')
+            held = listens(old) if old else None
+            holds = old and active(unit_for(r['id'])) and held[1] == port and listeners_overlap(held[0], listen)
+            if not holds and not available(listen, port, quic): raise TtError('tt_port_busy')
+            if holds and quic and not held[2] and not available(listen, port, udp_only=True): raise TtError('tt_port_busy')
             if r['outbound'] == 'socks5': check_socks(r['socksAddress'])
-    return dict(fingerprint=digest(dict(payload=p,saved=saved,release=release,certificates=certs,adopted=adopted)),
+    covered = dict(payload=p,saved=saved,release=release,certificates=certs,adopted=adopted)
+    if shared:
+        covered['front'] = tt_front.digested(shared)
+    extra = dict(front=tt_front.public(shared), _front=shared) if shared else {}
+    return dict(fingerprint=digest(covered), **extra,
         resources=len(p['resources']), users=len(p['users']), restart=True,
         creates=sum(r['id'] not in saved and not r['deleted'] for r in p['resources']),
         updates=sum(r['id'] in saved and not r['deleted'] for r in p['resources']),
@@ -230,7 +279,9 @@ def preflight(store, p):
 def plan(store, req):
     p = parse_payload(req['payload'])
     if p['workspaceId'] != req['id']: raise TtError()
-    return preflight(store,p)
+    result = preflight(store,p)
+    result.pop('_front', None)
+    return result
 
 
 def state(store, workspace, pending_job=None):
@@ -246,8 +297,12 @@ def state(store, workspace, pending_job=None):
             result.append(managed_existing.state(store, saved, 'tt', pending_job, found=found))
             continue
         cr = certificates.record(saved['spec']['certificateId'])
-        result.append(dict(id=rid,workspaceId=workspace,confirmed=confirmed(saved),
-            spec=saved['spec'],clients=saved['clients'],revision=saved['revision'],certificate=certificates.public(cr)))
+        observation = dict(id=rid,workspaceId=workspace,confirmed=confirmed(saved),
+            spec=saved['spec'],clients=saved['clients'],revision=saved['revision'],certificate=certificates.public(cr))
+        if saved.get('placed'):
+            import tt_front
+            tt_front.annotate(observation, saved)
+        result.append(observation)
     return result
 
 
@@ -264,7 +319,8 @@ class TtApply:
             if native: prerequisites()
             readiness = None
             if checkpoint == 0:
-                if preflight(self.store,p)['fingerprint'] != req['fingerprint']: raise TtError('tt_conflict')
+                preview = preflight(self.store,p)
+                if preview['fingerprint'] != req['fingerprint']: raise TtError('tt_conflict')
                 check_revocations(self.store, p, persist=True)
                 backup = self.store.directory / ('tt-backup-'+req['id']+'.json')
                 if not backup.exists():
@@ -273,18 +329,23 @@ class TtApply:
                     mkdir(ROOT)
                     try: create_key(KEY,in_use=any(not r.get('adopted') for r in owned(self.store).values()))
                     except (OSError,ValueError): raise TtError('tt_conflict')
+                if preview.get('_front'):
+                    import tt_front
+                    tt_front.prepare(self.store, req['id'], preview['_front'], p)
                 code='tt_preparing'
             elif checkpoint <= len(p['resources']):
                 r=p['resources'][checkpoint-1]
                 old=owned(self.store).get(r['id'])
+                import tt_front
+                placed=tt_front.placed(self.store, req['id']).get(r['id'])
                 if 'adoption' in r:
                     import managed_existing
                     managed_existing.apply(self.store, req, p, r, old, 'tt', checkpoint)
                     return
                 if r['deleted']:
                     if old is None: raise TtError('tt_conflict')
-                    wanted={**old,'spec':r,'revision':digest(p)};data=[]
-                else: wanted,data=desired(p,r,old)
+                    wanted={**old,'spec':r,'revision':payload_revision(p)};data=[]
+                else: wanted,data=desired(p,r,old,placed=placed)
                 before=current_hashes(r['id'])
                 after=[None]*4 if r['deleted'] else wanted['hashes']
                 intent=self.store.directory/('tt-intent-'+req['id']+'-'+r['id']+'.json')
@@ -302,11 +363,13 @@ class TtApply:
                     # does not hold before anything changes, so a busy port
                     # never stops a working endpoint; a moved listener on the
                     # held port is probed once that service is stopped.
-                    holds=bool(old and running and old['spec']['port']==r['port'])
-                    if enabled and not holds and not available(r['listen'],r['port'],r['quic']): raise TtError('tt_port_busy')
-                    if enabled and holds and old['spec']['listen']==r['listen'] and r['quic'] and not old['spec']['quic'] and not available(r['listen'],r['port'],udp_only=True):
+                    listen,port,quic=bound(r,placed)
+                    held=listens(old) if old else None
+                    holds=bool(old and running and held[1]==port)
+                    if enabled and not holds and not available(listen,port,quic): raise TtError('tt_port_busy')
+                    if enabled and holds and held[0]==listen and quic and not held[2] and not available(listen,port,udp_only=True):
                         raise TtError('tt_port_busy')
-                    if r['deleted'] or not enabled or holds and old['spec']['listen']!=r['listen']:
+                    if r['deleted'] or not enabled or holds and held[0]!=listen:
                         if running: run(['/usr/bin/systemctl','stop',unit],timeout=60)
                         running=False
                     if r['deleted']:
@@ -314,13 +377,13 @@ class TtApply:
                         for f in paths(r['id']): f.unlink(missing_ok=True)
                         certificates.unbind(r['id'])
                     else:
-                        if enabled and holds and not running and not available(r['listen'],r['port'],r['quic']):
+                        if enabled and holds and not running and not available(listen,port,quic):
                             raise TtError('tt_port_busy')  # recover() restarts the old endpoint.
                         mkdir(ROOT/r['id'])
                         for f,b in zip(paths(r['id']),data): atomic_file(f,b,0o644 if f.suffix=='.service' else 0o600)
                         run(['/usr/bin/systemctl','daemon-reload'])
                         certificates.unbind(r['id'])
-                        certificates.bind(r['certificateId'],r['id'],unit,r['listen'],r['port'])
+                        certificates.bind(r['certificateId'],r['id'],unit,listen,port)
                         if enabled:
                             # One restart after the write; no stop first, so
                             # clients are cut off for the restart only.
@@ -333,7 +396,11 @@ class TtApply:
                     self.store.checkpoint(req['id'], checkpoint + 1, 'tt_applying', req['count'])
                 return
             else:
-                if any(not r['confirmed'] or r['revision'] != digest(p) for r in state(self.store,p['workspaceId'],pending_job=req['id'])): raise TtError('tt_conflict')
+                import tt_front
+                tt_front.placed(self.store, req['id'])  # Not after an undo.
+                if any(not r['confirmed'] or r['revision'] != payload_revision(p) for r in state(self.store,p['workspaceId'],pending_job=req['id'])): raise TtError('tt_conflict')
+                # Then the shared TLS front: VLESS holders move, then its routes.
+                tt_front.finish(self.store, req['id'])
                 # Every enabled endpoint completed a TLS handshake with its
                 # certificate after its restart (verify_service), so the
                 # device's check right after the job need not be repeated.
@@ -350,6 +417,10 @@ class TtApply:
         and raises when restoring failed."""
         with lock():
             p = self.p
+            import tt_front
+            if checkpoint >= 1 and tt_front.transactional(tt_front.read(self.store, self.req['id'])):
+                # Behind the shared front: endpoints and front back to the snapshot.
+                return tt_front.undo(self.store, self.req['id'], p)
             if not 1 <= checkpoint <= len(p['resources']):
                 return None
             status = 'failed' if checkpoint == 1 else 'partially_applied'
@@ -366,32 +437,12 @@ class TtApply:
             current = current_hashes(rid)
             if any(v not in (allowed['before'][i], allowed['after'][i]) for i, v in enumerate(current)):
                 return None
-            if old and confirmed(old) or not old and current == [None] * 4 and not active(unit):
+            if restored(rid, old):
                 intent.unlink()
                 return status
             backup = self.store.directory / ('tt-backup-' + self.req['id'] + '.json')
             files = json.loads(safe_path(backup, max_bytes=16777216).read_text())['files'].get(rid) or [None] * 4
-            if active(unit):
-                run(['/usr/bin/systemctl', 'stop', unit], timeout=60)
-            for f, data in zip(paths(rid), files):
-                if data is None:
-                    f.unlink(missing_ok=True)
-                else:
-                    if f.suffix != '.service':
-                        mkdir(f.parent)
-                    atomic_file(f, base64.b64decode(data), 0o644 if f.suffix == '.service' else 0o600)
-            run(['/usr/bin/systemctl', 'daemon-reload'])
-            certificates.unbind(rid)
-            if old and not old['spec']['deleted']:
-                spec = old['spec']
-                certificates.bind(spec['certificateId'], rid, unit, spec['listen'], spec['port'])
-            if old and old['spec']['enabled'] and not old['spec']['deleted']:
-                run(['/usr/bin/systemctl', 'enable', unit])
-                run(['/usr/bin/systemctl', 'restart', unit], timeout=60)
-            else:
-                run(['/usr/bin/systemctl', 'disable', unit], check=False)
-            if not (confirmed(old) if old else current_hashes(rid) == [None] * 4 and not active(unit)):
-                raise TtError('tt_failed')
+            restore_endpoint(rid, old, files)
             intent.unlink()
             return status
 
@@ -429,6 +480,39 @@ class TtApply:
                 (self.store.directory / ('tt-intent-' + req_id + '-' + res_id + '.json')).unlink(missing_ok=True)
 
         restore_backup(self.store.directory / ('tt-backup-' + req_id + '.json'), restore)
+
+
+def restored(rid, old):
+    """Endpoint ``rid`` is as ``old`` recorded it (None: it does not exist)."""
+    return confirmed(old) if old else current_hashes(rid) == [None] * 4 and not active(unit_for(rid))
+
+
+def restore_endpoint(rid, old, files):
+    """Put endpoint ``rid`` back as record ``old`` describes it, with the
+    backed-up ``files`` (base64, None: absent): files, unit, certificate link
+    and service state, confirmed by reading them. Raises when it is not."""
+    unit = unit_for(rid)
+    if active(unit):
+        run(['/usr/bin/systemctl', 'stop', unit], timeout=60)
+    for f, data in zip(paths(rid), files):
+        if data is None:
+            f.unlink(missing_ok=True)
+        else:
+            if f.suffix != '.service':
+                mkdir(f.parent)
+            atomic_file(f, base64.b64decode(data), 0o644 if f.suffix == '.service' else 0o600)
+    run(['/usr/bin/systemctl', 'daemon-reload'])
+    certificates.unbind(rid)
+    if old and not old['spec']['deleted']:
+        host, port, _ = listens(old)
+        certificates.bind(old['spec']['certificateId'], rid, unit, host, port)
+    if old and old['spec']['enabled'] and not old['spec']['deleted']:
+        run(['/usr/bin/systemctl', 'enable', unit])
+        run(['/usr/bin/systemctl', 'restart', unit], timeout=60)
+    else:
+        run(['/usr/bin/systemctl', 'disable', unit], check=False)
+    if not restored(rid, old):
+        raise TtError('tt_failed')
 
 
 def drop_foreign(store, rid, record, save):

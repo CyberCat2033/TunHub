@@ -101,6 +101,11 @@ def discover(store):
                 break
         except (OSError, ValueError, PanelError):
             continue
+    try:
+        import vless_front
+        vless_front.discovery(store, panels)  # Inbounds behind the shared TLS front: IP:443.
+    except Exception:
+        pass  # Discovery stays readable; the raw rows are shown.
     if access is None:
         candidate = external_access()
         if candidate and any(p['port'] == candidate['port'] and p['basePath'] == candidate.get('basePath', '/') and p['tls'] == candidate.get('tls', False) for p in panels): access = candidate

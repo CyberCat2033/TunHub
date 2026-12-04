@@ -13,6 +13,7 @@ import '../runner/runner_controller.dart';
 import 'tt_certificates.dart';
 import 'tt_dialog.dart';
 import 'listen_port_assist.dart';
+import 'shared_port.dart';
 import 'vpn_controller.dart';
 import 'missing_on_server_notice.dart';
 import 'adopt_resource.dart';
@@ -104,7 +105,7 @@ class _TtPanelState extends State<TtPanel> {
     );
   }
 
-  Future<void> edit([TrustTunnelEndpoint? current]) async {
+  Future<void> edit([TrustTunnelEndpoint? current, bool moving = false]) async {
     if (!await widget.runner.ensureReady() || !mounted) return;
     if (current?.spec.containsKey('adoption') == true) {
       final spec = await editAdoptedResource(context, current!.spec);
@@ -120,15 +121,27 @@ class _TtPanelState extends State<TtPanel> {
     final spec =
         current?.spec ?? await widget.controller.ttDefaults(widget.serverId);
     if (spec == null || !mounted) return;
+    // The form tells a free 443 from one shared through the TLS front.
+    await widget.runner.refreshFront();
+    if (!mounted) return;
+    final held = widget.controller.heldPorts(
+      widget.serverId,
+      software: widget.runner.software?.call(),
+      own: current?.spec,
+    );
     final value = await showDialog<TrustTunnelEndpoint>(
       context: context,
       builder: (_) => ManagedTtDialog(
         serverId: widget.serverId,
         spec: spec,
         existing: current != null,
-        heldPorts: widget.controller.heldPorts(
-          widget.serverId,
-          software: widget.runner.software?.call(),
+        heldPorts: held,
+        moving: moving,
+        sharedPort: sharedPortCheck(
+          controller: widget.controller,
+          serverId: widget.serverId,
+          front: widget.runner.front,
+          held: held,
           own: current?.spec,
         ),
         runner: widget.runner,
@@ -140,13 +153,14 @@ class _TtPanelState extends State<TtPanel> {
         duration: AppMotion.duration(context, widget.motion),
       ),
     );
-    if (value == null) return;
+    if (value == null || !mounted) return;
     await saveAndApply(
       widget.controller,
       target: ttTarget(widget.serverId),
       save: () => widget.controller.saveTt(value),
       added: current == null && !value.deleted,
       deleted: value.deleted && current != null && !current.deleted,
+      context: context,
     );
   }
 
@@ -274,10 +288,36 @@ class _TtPanelState extends State<TtPanel> {
                     storageId: 'tt-${e.id}',
                     onTap: !c.canMutate || r.busy ? null : () => edit(e),
                     tapHint: l.vpnEdit,
-                    footer: ConnectionCheckView(
-                      controller: c,
-                      target: (target: target, resource: e.id),
-                      onEdit: () => edit(e),
+                    footer: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        ConnectionCheckView(
+                          controller: c,
+                          target: (target: target, resource: e.id),
+                          onEdit: () => edit(e),
+                        ),
+                        SharedPortCardNote(
+                          controller: c,
+                          serverId: widget.serverId,
+                          target: target,
+                          spec: e.spec,
+                          front: r.front,
+                          tt: true,
+                          onMove: !c.canMutate || r.busy
+                              ? null
+                              : () => edit(
+                                  TrustTunnelEndpoint(
+                                    serverId: widget.serverId,
+                                    spec: {
+                                      ...e.spec,
+                                      'port': sharedTlsPort,
+                                      'externalPort': sharedTlsPort,
+                                    },
+                                  ),
+                                  true,
+                                ),
+                        ),
+                      ],
                     ),
                     title: e.name,
                     subtitle: '${e.spec['domain']}',
@@ -417,10 +457,14 @@ class TtSettingsEditor extends StatelessWidget {
     this.issueWaiting = false,
     this.certificateStatus = const [],
     this.portAssist,
+    this.sharedPort,
     this.onListenEdited,
     super.key,
   });
   final Map<String, TextEditingController> fields;
+
+  /// Under the port: how 443 is shared (see [SharedPortSection]).
+  final Widget? sharedPort;
 
   /// The person typed or picked the listen address.
   final VoidCallback? onListenEdited;
@@ -488,6 +532,7 @@ class TtSettingsEditor extends StatelessWidget {
               },
             ),
             field('port', l.ttPort, number: true),
+            ?sharedPort,
             if (inheritedEgress)
               AppNotice(
                 message: l.egressTtInherited,
@@ -608,10 +653,18 @@ class ManagedTtDialog extends StatefulWidget {
     required this.motion,
     this.existing = false,
     this.heldPorts = const [],
+    this.sharedPort,
+    this.moving = false,
     super.key,
   });
   final String serverId;
   final Map<String, Object?> spec;
+
+  /// What 443 offers this endpoint through the shared TLS front.
+  final SharedPortCheck? sharedPort;
+
+  /// Opened to move the endpoint to 443: its clients change port.
+  final bool moving;
 
   /// TCP ports taken on the server, for the listen port (see
   /// [ListenPortAssist]).
@@ -666,6 +719,11 @@ class _ManagedTtState extends State<ManagedTtDialog> {
       held: widget.heldPorts,
       automatic: !widget.existing,
       onChanged: () => setState(() => invalid = false),
+      shared: widget.sharedPort == null
+          ? null
+          : (listen) => widget.sharedPort!(listen, [
+              fields['domain']!.text.trim(),
+            ], true),
     );
     _certificatesSignature = canonicalJson(_certificates);
     applyDefaultTtCertificate(spec, fields, _certificates);
@@ -769,6 +827,11 @@ class _ManagedTtState extends State<ManagedTtDialog> {
             onChanged: () => setState(() => invalid = false),
             onListenEdited: () => listenSuggestion?.edited(),
             portAssist: portAssist,
+            sharedPort: SharedPortSection(
+              assist: portAssist,
+              quic: true,
+              moving: widget.moving,
+            ),
             certificateStatus: [
               if (pendingCertificateId != null) ...[
                 AppFormHint(l.ttCertificatePending),
@@ -859,6 +922,9 @@ class _ManagedTtState extends State<ManagedTtDialog> {
                     spec['domain'] = (spec['domain'] as String).toLowerCase();
                     spec['endpoint'] = spec['domain'];
                     spec['externalPort'] = spec['port'];
+                    // Behind the front TrustTunnel is TCP only: profiles
+                    // must not offer QUIC (owner 2026-12-03).
+                    if (portAssist.onSharedPort) spec['quic'] = false;
                     spec['rotation'] =
                         (widget.spec['rotation'] as int) + (rotate ? 1 : 0);
                     Navigator.pop(

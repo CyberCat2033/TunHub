@@ -5,6 +5,7 @@ import '../l10n/app_localizations.dart';
 import '../runner/panel_login_view.dart';
 import '../runner/runner_controller.dart';
 import 'adoption_spec.dart';
+import 'shared_port.dart';
 import 'vpn_controller.dart';
 import 'vpn_strings.dart';
 
@@ -65,9 +66,16 @@ Future<void> adoptExistingResource(
         'panelPort': panelPort ?? runner.panelAccess!.port,
       };
     }
+    final sniRejected =
+        protocol == 'vless' &&
+        realityClientSniRejected((snapshot['row'] as Map)['streamSettings']);
     final result = await showDialog<Map<String, Object?>>(
       context: context,
-      builder: (_) => AdoptedResourceDialog(spec: spec, consent: true),
+      builder: (_) => AdoptedResourceDialog(
+        spec: spec,
+        consent: true,
+        sniRejected: sniRejected,
+      ),
       animationStyle: AnimationStyle(
         duration: AppMotion.duration(context, motion),
       ),
@@ -102,13 +110,15 @@ Future<void> adoptExistingResource(
 
 /// The save step shared by the VLESS, AmneziaWG and TrustTunnel panels
 /// (UI-52): haptics follow a successful save, and only then is [target]
-/// planned and applied.
+/// planned and applied. With [context], a plan that needs the shared port
+/// 443 asks the person first ([resolveSharedPort]).
 Future<void> saveAndApply(
   VpnController controller, {
   required String target,
   required Future<void> Function() save,
   bool added = false,
   bool deleted = false,
+  BuildContext? context,
 }) async {
   await save();
   if (controller.error != null) return;
@@ -118,24 +128,48 @@ Future<void> saveAndApply(
     AppHaptics.added();
   }
   await controller.prepareAndApply(serverIds: {target});
+  if (context != null && context.mounted) {
+    await resolveSharedPort(context, controller, target);
+  }
 }
 
 Future<Map<String, Object?>?> editAdoptedResource(
   BuildContext context,
-  Map<String, Object?> spec,
-) => showDialog<Map<String, Object?>>(
+  Map<String, Object?> spec, {
+  bool sniRejected = false,
+}) => showDialog<Map<String, Object?>>(
   context: context,
-  builder: (_) => AdoptedResourceDialog(spec: spec),
+  builder: (_) => AdoptedResourceDialog(spec: spec, sniRejected: sniRejected),
 );
+
+/// The REALITY SNI warning of an adopted VLESS inbound, read again from its
+/// panel ([realityClientSniRejected]); false when the panel is not the
+/// connected one or the read fails.
+Future<bool> adoptedSniRejected(RunnerController runner, Map spec) async {
+  final adoption = spec['adoption'] as Map?;
+  final source = int.tryParse('${adoption?['sourceId']}');
+  if (source == null || runner.panelAccess?.port != adoption?['panelPort']) {
+    return false;
+  }
+  final snapshot = await runner.readInbound(source);
+  return realityClientSniRejected(
+    (snapshot?['row'] as Map?)?['streamSettings'],
+  );
+}
 
 class AdoptedResourceDialog extends StatefulWidget {
   const AdoptedResourceDialog({
     required this.spec,
     this.consent = false,
+    this.sniRejected = false,
     super.key,
   });
   final Map<String, Object?> spec;
   final bool consent;
+
+  /// The inbound gives clients a REALITY SNI it does not accept
+  /// ([realityClientSniRejected]): a warning, the action stays.
+  final bool sniRejected;
   @override
   State<AdoptedResourceDialog> createState() => _AdoptedResourceDialogState();
 }
@@ -160,10 +194,22 @@ class _AdoptedResourceDialogState extends State<AdoptedResourceDialog> {
   @override
   Widget build(BuildContext context) {
     final l = AppLocalizations.of(context);
+    final sniNotice = widget.sniRejected
+        ? AppNotice(
+            key: const ValueKey('adopt-sni-rejected'),
+            message: l.vpnAdoptSniRejected,
+            error: true,
+            icon: Icons.warning_amber_outlined,
+          )
+        : null;
     if (widget.consent) {
       return AlertDialog(
         title: Text(l.vpnAdopt),
-        content: Text(l.vpnAdoptWarning),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [?sniNotice, Text(l.vpnAdoptWarning)],
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
@@ -187,6 +233,7 @@ class _AdoptedResourceDialogState extends State<AdoptedResourceDialog> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              ?sniNotice,
               TextField(
                 key: const ValueKey('adopt-name'),
                 controller: name,

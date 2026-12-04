@@ -90,6 +90,15 @@ def preflight(store, panel_id, p, rows=None, api=None):
     if p.get('observedHash') != digest(normal(current)):
         raise VlessError('vless_conflict')
     desired = wanted(current, p.get('patch'))
+    import vless_front
+    route = vless_front.backend_route(current)
+    if route is not None:
+        # Behind the shared TLS front: its address, port and SNI are the
+        # front's route; moving it out of the front is not an edit.
+        names = vless_front.route_of_row(desired)
+        if ((desired['listen'], desired['port']) != (current.get('listen'), current.get('port')) or names is None
+                or names[0] != route['kind'] or {n.lower() for n in names[1] if n} != set(route['serverNames'])):
+            raise VlessError('front_in_use')
     if desired['enable'] and (desired['port'], _wild(desired['listen']), desired['enable']) != (current.get('port'), _wild(current.get('listen')), current.get('enable')):
         if any(r['id'] != current['id'] and r.get('enable') and r['port'] == desired['port'] for r in rows):
             raise VlessError('vless_port_busy')

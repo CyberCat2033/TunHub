@@ -153,7 +153,7 @@ class AdoptionRemote extends f.Remote {
             'workspaceId': p['workspaceId'],
             'spec': row,
             'confirmed': true,
-            'revision': vlessRevision(Map<String, Object?>.from(p)),
+            'revision': vlessRevision(withoutFrontFlag(p)),
             'proxy': protocol == 'vless'
                 ? {
                     'type': 'vless',
@@ -474,6 +474,72 @@ void main() {
       },
     );
   }
+  group('realityClientSniRejected', () {
+    Map<String, Object?> stream(Object? serverName, List names) => {
+      'network': 'tcp',
+      'security': 'reality',
+      'realitySettings': {
+        'serverNames': names,
+        'settings': {'publicKey': 'k', 'serverName': ?serverName},
+      },
+    };
+    test('a client SNI outside serverNames is rejected', () {
+      expect(
+        realityClientSniRejected(stream('a.example', ['b.example'])),
+        isTrue,
+      );
+      expect(
+        realityClientSniRejected(
+          jsonEncode(stream('A.example', ['a.example'])),
+        ),
+        isTrue,
+      );
+    });
+    test('a listed or empty client SNI is accepted', () {
+      expect(
+        realityClientSniRejected(
+          stream('b.example', ['a.example', 'b.example']),
+        ),
+        isFalse,
+      );
+      expect(realityClientSniRejected(stream('', ['a.example'])), isFalse);
+      expect(realityClientSniRejected(stream(null, ['a.example'])), isFalse);
+      expect(
+        realityClientSniRejected({'network': 'tcp', 'security': 'tls'}),
+        isFalse,
+      );
+      expect(realityClientSniRejected('not json'), isFalse);
+    });
+  });
+  testWidgets('adoption consent warns about a rejected REALITY SNI', (
+    tester,
+  ) async {
+    Future<void> open(bool rejected) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          locale: const Locale('en'),
+          supportedLocales: AppLocalizations.supportedLocales,
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          home: Scaffold(
+            body: AdoptedResourceDialog(
+              spec: spec('vless'),
+              consent: true,
+              sniRejected: rejected,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await open(true);
+    expect(find.byKey(const ValueKey('adopt-sni-rejected')), findsOneWidget);
+    expect(find.textContaining('Fix the SNI in the panel'), findsOneWidget);
+    expect(find.byKey(const ValueKey('adopt-confirm')), findsOneWidget);
+    await open(false);
+    expect(find.byKey(const ValueKey('adopt-sni-rejected')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
   testWidgets(
     'VLESS selection pencil shares the top title row, selection still works',
     (tester) async {

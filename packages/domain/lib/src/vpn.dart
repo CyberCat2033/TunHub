@@ -233,6 +233,31 @@ bool validVlessTarget(String value) =>
 /// An SNI the domain accepts (the schema pattern; ASCII only).
 bool validVlessSni(String value) => _vlessFieldValid('sni', value);
 
+/// True when a 3x-ui REALITY inbound hands its clients an SNI it does not
+/// accept: the client `realitySettings.settings.serverName` is set and is not
+/// one of `realitySettings.serverNames`. An adopted inbound keeps that SNI in
+/// its profile (the runner takes it as is), so such clients do not connect.
+/// [streamSettings] is the inbound's stream as a JSON string or a map.
+bool realityClientSniRejected(Object? streamSettings) {
+  final Object? stream;
+  try {
+    stream = streamSettings is String
+        ? jsonDecode(streamSettings)
+        : streamSettings;
+  } on FormatException {
+    return false;
+  }
+  if (stream is! Map || stream['security'] != 'reality') return false;
+  final reality = stream['realitySettings'];
+  if (reality is! Map) return false;
+  final client = reality['settings'];
+  final name = client is Map ? client['serverName'] : null;
+  if (name is! String || name.isEmpty) return false;
+  final names = reality['serverNames'];
+  // Xray looks the SNI up in serverNames as is.
+  return !(names is List && names.contains(name));
+}
+
 final class VlessInbound {
   VlessInbound({required this.serverId, required Map<String, Object?> spec})
     : spec = Map.unmodifiable({

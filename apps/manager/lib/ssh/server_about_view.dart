@@ -10,6 +10,7 @@ import '../network/server_ip_diagnostics.dart';
 import '../vpn/vpn_controller.dart';
 import 'ssh_controller.dart';
 import 'client_egress_card.dart';
+import 'shared_port_card.dart';
 import '../app_strings.dart';
 import 'server_service_mode_view.dart';
 import 'runner_incidents_view.dart';
@@ -141,6 +142,12 @@ class ServerAboutView extends StatelessWidget {
                   ),
               ],
             ),
+          ),
+          SharedPortCard(
+            controller: c.runner,
+            serverId: c.serverId,
+            vpn: vpn,
+            motion: motion,
           ),
           AppSettingsSection(
             title: l.uiTraffic,

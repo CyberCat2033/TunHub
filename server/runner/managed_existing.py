@@ -13,7 +13,7 @@ import re
 
 from sysutil import create_key, key_valid
 from panel import PanelError, atomic_file, safe_file
-from vless import VlessError, canonical, digest, unconfirmed_reason
+from vless import VlessError, canonical, digest, payload_revision, unconfirmed_reason
 
 TABLES = {'vless': 'vless_resources', 'awg': 'awg_resources', 'tt': 'tt_resources'}
 
@@ -110,7 +110,7 @@ def guard(store, p, r, old, protocol, snapshot):
         raise VlessError('vpn_adoption_conflict')
 
 
-def preflight(store, p, r, old, protocol, inbounds=None):
+def preflight(store, p, r, old, protocol, inbounds=None, placed=None):
     if r.get('deleted') and (not old or old.get('deleted')):
         return old.get('observedHash') if old else None
     a = adapter(protocol)
@@ -118,7 +118,7 @@ def preflight(store, p, r, old, protocol, inbounds=None):
                           expected_hash=old['observedHash'] if old else r['adoption']['observedHash'])
                if protocol == 'vless' else a.snapshot(store, p, r))
     guard(store, p, r, old, protocol, current)
-    a.build(store, p, r, old, current, preview=True)
+    a.build(store, p, r, old, current, preview=True, **placement(protocol, placed))
     return current['fingerprint']
 
 
@@ -141,7 +141,12 @@ def read_intent(path):
     return json.loads(path.read_text())
 
 
-def apply(store, req, p, r, old, protocol, checkpoint):
+def placement(protocol, placed):
+    """VLESS behind the shared TLS front: {id: internal port} (vless_front)."""
+    return {'placed': placed or {}} if protocol == 'vless' else {}
+
+
+def apply(store, req, p, r, old, protocol, checkpoint, placed=None):
     if r.get('deleted') and (not old or old.get('deleted')):
         record = dict(old) if old else dict(
             adopted=True, deleted=True, workspaceId=p['workspaceId'],
@@ -149,7 +154,7 @@ def apply(store, req, p, r, old, protocol, checkpoint):
         )
         if protocol == 'vless':
             record['panelId'] = p['panelId']
-        record['revision'] = digest(p)
+        record['revision'] = payload_revision(p)
         record['jobId'] = req['id']
         with store.db:
             store.db.execute('INSERT INTO ' + TABLES[protocol] + ' VALUES (?,?) '
@@ -163,7 +168,7 @@ def apply(store, req, p, r, old, protocol, checkpoint):
                    if protocol == 'vless' else a.snapshot(store, p, r))
         guard(store, p, r, old, protocol, current)
         key(store)
-        intent = a.build(store, p, r, old, current)
+        intent = a.build(store, p, r, old, current, **placement(protocol, placed))
         if protocol == 'vless' and r['deleted'] and current['row'] is not None:
             from panel_clients import capture
             from vless import panel_for
@@ -191,7 +196,7 @@ def apply(store, req, p, r, old, protocol, checkpoint):
         from vless import panel_for
         cleanup(panel_for(store, p['panelId']), intent.get('cleanupClients', []))
     data = dict(intent['record'], adopted=True, deleted=r['deleted'], workspaceId=p['workspaceId'],
-                panelId=p['panelId'], spec=r, revision=digest(p),
+                panelId=p['panelId'], spec=r, revision=payload_revision(p),
                 keyId=intent['keyId'], jobId=req['id'],
                 observedHash=observed['fingerprint'])
     if protocol != 'vless':
@@ -287,7 +292,8 @@ def state(store, saved, protocol, pending_job=None, inbounds=None, found=None):
                        clients=saved.get('clients', []),
                        proxy=saved.get('proxy', {}), revision=saved.get('revision', ''))
     if protocol == 'vless' and not confirmed and isinstance(row, dict) and not saved.get('deleted'):
-        observation['reason'] = unconfirmed_reason(row)
+        import vless_front
+        observation['reason'] = unconfirmed_reason(row, vless_front.placed_now().get(saved['spec']['id']))
     return observation
 
 
@@ -306,7 +312,7 @@ def recover_vless_readback(store, saved, observed):
         payload = vless.parse_payload(request['payload'])
         resource = next((r for r in payload['resources'] if r['id'] == saved['spec']['id']), None)
         if (resource != saved['spec'] or payload['workspaceId'] != saved['workspaceId']
-                or payload['panelId'] != saved['panelId'] or digest(payload) != saved['revision']):
+                or payload['panelId'] != saved['panelId'] or payload_revision(payload) != saved['revision']):
             return observed
         intent = read_intent(intent_path(store, saved['jobId'], resource['id']))
         if (intent['requestHash'] != request_hash(payload, 'vless', resource['id'])

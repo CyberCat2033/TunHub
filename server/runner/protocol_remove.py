@@ -305,6 +305,21 @@ def xray_routes_guard(protocol):
             raise RemovalError('relay_disable_first')
 
 
+def drop_front_routes(protocol, job_id):
+    """Resources of the removed protocol behind the shared TLS front lose
+    their routes; the front stays, as when one resource is deleted. A
+    failure puts the front back and raises."""
+    kinds = dict(vless=('reality', 'tls'), trusttunnel=('tt',)).get(protocol)
+    if not kinds:
+        return False
+    import front
+    import front_join
+    remover = front_join.Protocol('protocol_remove', RemovalError, 'protocol_remove_conflict',
+                                  'protocol_remove_failed', 'protocol_remove_conflict')
+    ids = {rid for rid, (_, route) in front.backends(front_join.load(remover)).items() if route['kind'] in kinds}
+    return front_join.drop_routes(remover, job_id, ids=ids)
+
+
 def plan(protocol):
     xray_routes_guard(protocol)
     record = discover(protocol)
@@ -377,6 +392,7 @@ class ProtocolRemoval:
                         raise RemovalError('protocol_remove_failed')
                 if any(Path('/sys/class/net', i['name']).exists() for i in record['interfaces']):
                     raise RemovalError('protocol_remove_failed')
+                drop_front_routes(record['protocol'], self.request['id'])
                 table = {'vless':'vless_resources','amneziawg':'awg_resources','trusttunnel':'tt_resources'}[record['protocol']]
                 with self.store.db:
                     self.store.db.execute('DELETE FROM ' + table)

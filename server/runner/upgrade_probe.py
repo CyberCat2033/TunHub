@@ -105,6 +105,15 @@ def probe_address(listen):
     return listen.strip('[]')
 
 
+def front_endpoint(port):
+    """(public address, 443) of a backend of the shared TLS front, else None."""
+    try:
+        from front import endpoint
+    except ImportError:
+        return None
+    return endpoint(port)
+
+
 def vless_targets(config_path=XRAY_CONFIG, db_path=PANEL_DB):
     """Enabled REALITY VLESS inbounds of the live Xray config, as client parameters.
 
@@ -143,7 +152,11 @@ def vless_targets(config_path=XRAY_CONFIG, db_path=PANEL_DB):
             xhttp = stream.get('xhttpSettings') or {}
             out['xhttpSettings'] = {k: xhttp[k] for k in ('path', 'host', 'mode') if k in xhttp}
         key = f"vless:{inbound.get('port')}" if address == '127.0.0.1' else f"vless:{address}:{inbound.get('port')}"
-        targets[key] = dict(address=address, port=inbound['port'], user=user, stream=out)
+        port = inbound['port']
+        if address == '127.0.0.1':
+            # Behind the shared TLS front: the check goes through it, by SNI.
+            address, port = front_endpoint(port) or (address, port)
+        targets[key] = dict(address=address, port=port, user=user, stream=out)
     return targets
 
 

@@ -133,8 +133,10 @@ WORK_KINDS = tuple(kind for _, kind in WORK_PREFIXES)
 WORK_EXPIRED = 'expired'
 RESUME_SECONDS = 7 * 86400  # A failed install keeps its downloads for a resume this long.
 SWEEP_INTERVAL = 900
-# Jobs that run apt-get themselves (tt_certificate installs certbot).
-GUARD_APT_KINDS = ('apt_update', 'apt_upgrade', 'tt_certificate')
+FRONT_SWEEP_INTERVAL = 30
+# Jobs that run apt-get themselves (tt_certificate installs certbot,
+# front_apply haproxy).
+GUARD_APT_KINDS = ('apt_update', 'apt_upgrade', 'tt_certificate', 'front_apply')
 TABLES = (
     'CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, request TEXT NOT NULL, status TEXT NOT NULL, checkpoint INTEGER NOT NULL, sequence INTEGER NOT NULL, cancel INTEGER NOT NULL, created REAL NOT NULL)',
     'CREATE TABLE IF NOT EXISTS events (id TEXT NOT NULL, sequence INTEGER NOT NULL, event TEXT NOT NULL, PRIMARY KEY(id,sequence))',
@@ -284,6 +286,8 @@ def cleanup_job_transients(directory, job_id):
                     f'client-egress-{job_id}.json', f'tt-certificate-{job_id}.json',
                     # The relay intent holds the inbound rows (client UUIDs).
                     f'relay-{job_id}.json',
+                    # The front snapshot: its previous config, for a rollback.
+                    f'front-{job_id}.json', f'vless-front-{job_id}.json', f'tt-front-{job_id}.json',
                     f'recover-{job_id}.json'):
         for p in directory.glob(pattern):
             try:
@@ -363,6 +367,11 @@ def resumable(store, row, request, required=None):
         return False  # Every step ran (a window rolled it back): a new attempt checks anew.
     if kind in WORK_KINDS and work_expired(store.directory, row['id'], kind):
         return False  # Its downloads and backups are gone: a new plan installs afresh.
+    if kind in ('vless_apply', 'tt_apply') and row['checkpoint'] > 0:
+        import tt_front
+        import vless_front
+        if (vless_front if kind == 'vless_apply' else tt_front).rolled_back(store.directory, row['id']):
+            return False  # Rows and front were put back: a new plan applies anew.
     if kind == 'egress_access' and row['checkpoint'] > 0 and \
             not (store.directory / ('egress-access-' + row['id'] + '.json')).is_file():
         return False  # Its intent expired: a new plan issues new access.
@@ -652,6 +661,15 @@ class Store:
                 return self.response(error.code)
             except Exception:
                 return self.response('egress_failed')
+        if action in ('front_state', 'front_plan'):
+            import front
+            try:
+                value = front.public(self) if action == 'front_state' else front.plan(self, req)
+                return {**self.response('ok'), 'front': value}
+            except front.FrontError as error:
+                return self.response(error.code if error.code in SCHEMA['codes'] else 'front_failed')
+            except Exception:
+                return self.response('front_failed')
         if action in ('relay_state', 'relay_plan', 'relay_link'):
             import relay_inbound as relay
             try:
@@ -1083,6 +1101,8 @@ class Store:
             status = 'needs_attention'
         if status is None:
             status = 'partially_applied' if row['checkpoint'] > 0 else 'failed'
+        elif status == 'failed' and code == 'cancelled':
+            status = 'cancelled'  # A cancel put everything back.
         self.finish(row['id'], status, code, req['count'])
         try:
             marker.unlink()
@@ -1186,6 +1206,34 @@ class Store:
                 # the client UUID is no longer needed.
                 cleanup_job_transients(self.directory, job_id)
             return .1
+        if req['kind'] == 'front_apply':
+            import front
+            task = front.FrontApply(self, req)
+            try:
+                if row['cancel']:
+                    task.rollback()
+                    status, code = 'cancelled', 'cancelled'
+                else:
+                    if pending:
+                        task.step(row['checkpoint'])
+                    if row['checkpoint'] + 1 < req['count']: return .1
+                    status, code = 'succeeded', 'succeeded'
+            except Exception as error:
+                if isinstance(error, front.FrontError) and error.code == 'front_busy' and not row['cancel']:
+                    return 1  # A runtime route holds the front lock for a moment.
+                # Codes and types only: command output may quote the config.
+                code = error.code if isinstance(error, front.FrontError) else 'front_failed'
+                if code not in SCHEMA['events']: code = 'front_failed'
+                status = 'cancelled' if row['cancel'] else 'failed'
+                try:
+                    task.rollback()
+                except Exception as failure:
+                    sys.stderr.write('[runner] front_apply rollback failed: %s\n' % type(failure).__name__)
+                    status, code = 'needs_attention', 'front_rollback_failed'
+            self.finish(job_id, status, code, req['count'])
+            if status in ('succeeded', 'cancelled', 'failed'):
+                cleanup_job_transients(self.directory, job_id)
+            return .1
         if req['kind']=='server_reboot':
             import server_reboot as reboot
             try:
@@ -1226,6 +1274,15 @@ class Store:
                 # A step failed and its undo had not finished (lock busy or a
                 # worker restart): finish the undo, never repeat the step.
                 return self.recover_step(task, req, row, json.loads(marker.read_text())['code'], marker)
+            if row['cancel'] and req['kind'] in ('vless_apply', 'tt_apply') and 0 < row['checkpoint'] < req['count']:
+                import tt_front
+                import vless_front
+                shared = vless_front if req['kind'] == 'vless_apply' else tt_front
+                if shared.transactional(shared.read(self, job_id)):
+                    # Behind the shared front a half-done job breaks connections: undo it.
+                    from panel import atomic_file
+                    atomic_file(marker, json.dumps(dict(code='cancelled')).encode())
+                    return self.recover_step(task, req, row, 'cancelled', marker)
             try:
                 if row['cancel']:
                     status = 'partially_applied' if row['checkpoint'] > 0 else 'cancelled'
@@ -1467,6 +1524,17 @@ def prune_runner_versions(base=RUNNER_BASE, current=None, references=None):
         os.close(lock)
 
 
+def sweep_front():
+    """Expired temporary routes of the TLS front (a probe whose own cleanup
+    never ran); nothing on a server without the front."""
+    try:
+        import front
+        if front.STATE.exists():
+            front.sweep()
+    except Exception as error:
+        sys.stderr.write(f'[runner] front sweep skipped: {type(error).__name__}\n')
+
+
 def sweep_disk(store):
     """Files that finished jobs no longer need, at start and then periodically:
     a long-running worker otherwise kept every failed download until a restart."""
@@ -1557,11 +1625,14 @@ def daemon(directory=STATE):
             except Exception as error:
                 ssh_guard = None
                 sys.stderr.write(f'[runner] ssh guard unavailable: {type(error).__name__}\n')
-            next_sample = next_sweep = 0
+            next_sample = next_sweep = next_front = 0
             while not stopping:
                 if time.monotonic() >= next_sweep:
                     sweep_disk(store)
                     next_sweep = time.monotonic() + SWEEP_INTERVAL
+                if time.monotonic() >= next_front:
+                    sweep_front()
+                    next_front = time.monotonic() + FRONT_SWEEP_INTERVAL
                 if time.monotonic() >= next_sample:
                     traffic.safe_migrate(store)
                     traffic.safe_sample(store)

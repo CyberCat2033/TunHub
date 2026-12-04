@@ -464,6 +464,7 @@ final class RunnerJob {
           'egress_apply',
           'egress_access',
           'relay_apply',
+          'front_apply',
           'inbound_update',
           'inbound_remove',
           'apt_update',
@@ -561,6 +562,9 @@ final class RunnerResponse {
       relay = value['relay'] == null
           ? null
           : Map<String, dynamic>.from(value['relay'] as Map),
+      front = value['front'] == null
+          ? null
+          : Map<String, dynamic>.from(value['front'] as Map),
       traffic = value['traffic'] == null
           ? null
           : Map<String, dynamic>.from(value['traffic'] as Map),
@@ -675,6 +679,9 @@ final class RunnerResponse {
 
   /// `relay_state`, `relay_plan` and `relay_link` results.
   final Map<String, dynamic>? relay;
+
+  /// `front_state` and `front_plan` results (shared TLS front on 443).
+  final Map<String, dynamic>? front;
 
   /// `traffic_read` result: [ServerTrafficReading.fromRunner] reads it.
   final Map<String, dynamic>? traffic;

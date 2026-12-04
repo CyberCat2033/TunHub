@@ -6,6 +6,7 @@ Each resource remains exclusively leased until cleanup is verified.
 from contextlib import contextmanager
 import copy
 import fcntl
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -42,6 +43,15 @@ STREAM_KEYS = ('transport', 'path', 'host', 'mode', 'xhttp')
 # (owner, 2026-12-03): its clients lose the connection meanwhile, so a lost
 # device gives it back after this many seconds, not after TTL.
 SWAP_TTL = 180
+# A check of 443 on a server whose TLS front holds that port (stage 5) never
+# lends the working inbound nor takes a high port: the temporary inbound
+# listens on loopback and the front lends it a route for the check's SNI
+# (front.runtime_add) for this long; the route outlives the lease by
+# FRONT_GRACE so the lease's own cleanup normally removes it, the daemon's
+# front sweep otherwise. With the SNI of a route of the group, the route
+# takes only the device's address, read from the SSH session of the RPC.
+FRONT_GRACE = 60
+PROC = Path('/proc')
 _HOST = re.compile(r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+')
 # A closed record (no credentials left) answers repeated probe_end calls for a
 # while, then goes: every RPC scans this directory.
@@ -234,11 +244,19 @@ def target_request(payload):
     """{protocol, panel, target, sni} and optionally the port of the future
     inbound (v104+); Target is the SNI with a port. Since v111 also the
     transport of the edited inbound (stream) and, for a saved one, its
-    resource and workspace: the check may then lend that inbound its port."""
+    resource and workspace: the check may then lend that inbound its port.
+    Since v118 the address of the form (address), which the device dials."""
     if (type(payload) is not dict
-            or set(payload) - {'port', 'stream', 'resource', 'workspace'} != {'protocol', 'panel', 'target', 'sni'}
+            or set(payload) - {'port', 'stream', 'resource', 'workspace', 'address'} != {'protocol', 'panel', 'target', 'sni'}
             or payload['protocol'] != 'reality_target'):
         raise ProbeError('probe_invalid')
+    if 'address' in payload:
+        try:
+            if type(payload['address']) is not str or len(payload['address']) > 45:
+                raise ValueError
+            ipaddress.ip_address(payload['address'])
+        except ValueError:
+            raise ProbeError('probe_invalid') from None
     if 'port' in payload and (type(payload['port']) is not int or not 1 <= payload['port'] <= 65535):
         raise ProbeError('probe_invalid')
     sni, target = payload['sni'], payload['target']
@@ -272,6 +290,105 @@ def target_spec(payload, key, port):
     except (vless.VlessError, ValueError, TypeError, KeyError):
         raise ProbeError('probe_invalid') from None
     return spec
+
+
+def _peer(value):
+    fields = value.split()
+    if len(fields) != 4:
+        return None
+    try:
+        found = []
+        for text in (fields[0], fields[2]):
+            address = ipaddress.ip_address(text.split('%', 1)[0])
+            if address.version == 6 and address.ipv4_mapped is not None:
+                address = address.ipv4_mapped
+            found.append(str(address))
+    except ValueError:
+        return None
+    return tuple(found)
+
+
+def ssh_peer(pid=None, depth=8):
+    """(device address, server address) of the SSH session this RPC runs in,
+    None when unknown: SSH_CONNECTION of the nearest process up the tree
+    that has it (sudo keeps it in its own environment, not its child's)."""
+    pid = os.getpid() if pid is None else pid
+    for _ in range(depth):
+        try:
+            environ = (PROC / str(pid) / 'environ').read_bytes()
+        except OSError:
+            return None
+        for item in environ.split(b'\0'):
+            if item.startswith(b'SSH_CONNECTION='):
+                return _peer(item[len(b'SSH_CONNECTION='):].decode('ascii', 'replace'))
+        try:
+            stat = (PROC / str(pid) / 'stat').read_text()
+            pid = int(stat.rsplit(')', 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+        if pid <= 1:
+            return None
+    return None
+
+
+def front_route(payload):
+    """Where a check of 443 goes through the TLS front: {address} or, for the
+    SNI of a route of that group, {address, src}; None without a front.
+
+    The address is the form's (the device dials it; one the front does not
+    hold is refused, probe_address_unavailable: the check would test another
+    place). Without it, the one the device reached SSH on (the app dials the
+    server's host), else the edited resource's group, else the first IPv4 the
+    front holds. A route limited to the device needs its address: when
+    the session names none (or another family), the check is refused
+    (probe_device_unknown) instead of taking every client of that SNI."""
+    import front
+    if payload.get('port') != front.TLS_PORT:
+        return None
+    try:
+        state = front.load()
+    except (OSError, ValueError, front.FrontError, PanelError):
+        raise ProbeError('probe_failed') from None
+    bound = state['bound']['tls'] if state else []
+    if not bound:
+        return None
+    peer = ssh_peer()
+    own = front.backends(state).get(payload.get('resource'))
+    if 'address' in payload:
+        address = str(ipaddress.ip_address(payload['address']))
+        if address not in bound:
+            raise ProbeError('probe_address_unavailable')
+    elif peer is not None and peer[1] in bound:
+        address = peer[1]
+    elif own is not None and own[0] in bound:
+        address = own[0]
+    else:
+        address = next((a for a in bound if front.family(a) == 4), bound[0])
+    group = next(g for g in front.served(state) if g['address'] == address)
+    if payload['sni'].lower() not in front.map_entries(group, []):
+        return dict(address=address)
+    if peer is None or front.family(peer[0]) != front.family(address):
+        raise ProbeError('probe_device_unknown')
+    return dict(address=address, src=peer[0])
+
+
+def front_add(info):
+    import front
+    route = info['front']
+    ttl = max(1, int(info['expires'] - time.time())) + FRONT_GRACE
+    try:
+        front.runtime_add(route['address'], info['observation']['spec']['sni'], info['port'], ttl=ttl,
+                          src=route.get('src'))
+    except front.FrontError as error:
+        raise ProbeError('probe_busy' if error.code in ('front_sni_conflict', 'front_busy') else 'probe_failed') from None
+
+
+def front_remove(info):
+    import front
+    try:
+        front.runtime_remove(info['front']['address'], info['observation']['spec']['sni'], port=info['port'])
+    except front.FrontError:
+        raise ProbeError('probe_cleanup') from None
 
 
 def target_port(rows, wanted):
@@ -359,14 +476,18 @@ def prepare_target(store, request):
     rows = api.call('/panel/api/inbounds/list')
     if not isinstance(rows, list):
         raise ProbeError()
-    port = target_port(rows, payload.get('port'))
-    if port != payload.get('port'):
-        source = swap_source(store, api, rows, payload)
-        if source is not None:
-            return prepare_swap(store, payload, key, api, *source)
-    expires = time.time() + TTL
+    route = front_route(payload)
+    if route is not None:
+        port = free_port(rows)
+    else:
+        port = target_port(rows, payload.get('port'))
+        if port != payload.get('port'):
+            source = swap_source(store, api, rows, payload)
+            if source is not None:
+                return prepare_swap(store, payload, key, api, *source)
+    expires = time.time() + (SWAP_TTL if route else TTL)
     spec = target_spec(payload, key, port)
-    spec['listen'] = ''
+    spec['listen'] = '127.0.0.1' if route else ''
     # The same inbound a managed REALITY resource gets, with probe identity.
     wanted = vless.wanted_inbound(dict(workspaceId='probe', users=[dict(id=key, enabled=True)]), spec)
     settings = json.loads(wanted['settings'])
@@ -375,12 +496,18 @@ def prepare_target(store, request):
     wanted.update(remark=TARGET_MARK + key, settings=vless.canonical(settings))
     keys = vless.material('probe', key)
     observed = dict(spec, endpoint='', externalPort=spec['port'])
+    if route is not None:
+        # The device dials 443; the inbound behind the front is no concern of its.
+        observed.update(endpoint=route['address'], port=payload['port'], externalPort=payload['port'], listen='')
     observation = dict(id=key, workspaceId='probe', confirmed=True, spec=observed, revision=vless.digest(wanted),
                        publicKey=keys['publicKey'], shortId=keys['shortId'],
                        clients=[dict(id=key, uuid=client['id'], enabled=True)])
-    return dict(id=key, status='prepared', requestHash=vless.digest(payload), protocol='reality_target',
+    info = dict(id=key, status='prepared', requestHash=vless.digest(payload), protocol='reality_target',
                 backend='reality_target', panelId=payload['panel'], wanted=wanted, port=spec['port'],
                 email=client['email'], expires=expires, observation=observation)
+    if route is not None:
+        info['front'] = route
+    return info
 
 
 def target_rows(api, info):
@@ -582,6 +709,9 @@ def apply(store, info):
         if len(rows) != 1:
             raise ProbeError()
         reality_ready(info['port'], info['observation']['spec']['sni'])
+        if info.get('front'):
+            # After the inbound answers: the device never meets a dead route.
+            front_add(info)
         info['afterHash'] = vless.digest(vless.normal(rows[0]))
         info['status'] = 'active'
         save(store, info)
@@ -686,8 +816,12 @@ def cleanup(store, info):
         drop_client_record(api, info['email'])
         return
     if info['backend'] == 'reality_target':
-        # By remark, not id: a crash between the add and the next save
-        # leaves no row id, and the remark is unique to this lease.
+        # The front's route first: the device stops reaching the inbound
+        # before it goes. Then by remark, not id: a crash between the add
+        # and the next save leaves no row id, and the remark is unique to
+        # this lease.
+        if info.get('front'):
+            front_remove(info)
         api = vless.panel_for(store, info['panelId'])
         for row in target_rows(api, info):
             api.call('/panel/api/inbounds/del/%d' % row['id'], {})

@@ -1180,6 +1180,71 @@ class VpnController extends ChangeNotifier {
     own: own,
   );
 
+  /// The app's TLS resources that listen on 443 of [serverId] directly,
+  /// without [own]: what a new resource on 443 would share the port with.
+  List<SharedPortHolder> sharedPortHolders(
+    String serverId, {
+    Map<String, Object?>? own,
+  }) => [
+    for (final r in [
+      for (final r in workspace.inbounds)
+        if (r.serverId == serverId) (protocol: 'vless', spec: r.spec),
+      for (final r in workspace.ttEndpoints)
+        if (r.serverId == serverId) (protocol: 'tt', spec: r.spec),
+    ])
+      if (r.spec['enabled'] == true &&
+          r.spec['deleted'] != true &&
+          r.spec['port'] == sharedTlsPort &&
+          r.spec['listen'] is String &&
+          r.spec['id'] != own?['id'])
+        (
+          id: r.spec['id'] as String,
+          protocol: r.protocol,
+          name: '${r.spec['name'] ?? ''}',
+          address: r.spec['listen'] as String,
+          tls:
+              r.protocol == 'tt' ||
+              r.spec['security'] == 'reality' ||
+              r.spec['security'] == 'tls',
+          serverNames: [
+            if (r.protocol == 'tt') '${r.spec['domain'] ?? ''}',
+            if (r.protocol == 'vless') '${r.spec['sni'] ?? ''}',
+          ],
+        ),
+  ];
+
+  /// Targets whose person agreed to one shared-port plan: its
+  /// [FrontJoinPlan.consentKey] (the front created, the resources moved).
+  /// The target's plans carry `front: true`; a plan that creates or moves
+  /// anything else asks again, so nothing moves without its own consent.
+  final _frontConsent = <String, String>{};
+
+  /// The shared-port plan a target waits on the person for (its prepare
+  /// stopped with `front_confirm`).
+  final frontQuestions = <String, FrontJoinPlan>{};
+
+  /// The person agreed to the shared-port plan [target] waits on: its next
+  /// plans carry `front: true` while they create and move just that.
+  void confirmFront(String target) {
+    final plan = frontQuestions.remove(target);
+    if (plan != null) _frontConsent[target] = plan.consentKey;
+    _prepareErrors.remove(target);
+    if (error == 'front_confirm') error = null;
+  }
+
+  /// Whether the observation of resource [id] on [target] says its route
+  /// behind the shared front no longer reaches it (port or listen moved in
+  /// 3x-ui by hand, or the endpoint's unit changed): shown, not corrected.
+  bool frontMoved(String target, String id) => _observed(target, id).any(
+    (o) =>
+        o['reason'] == 'front_moved' || (o['front'] as Map?)?['drift'] == true,
+  );
+
+  Iterable<Map> _observed(String target, String id) =>
+      (workspace.servers[target]?['observed'] as List? ?? const [])
+          .whereType<Map>()
+          .where((o) => o['id'] == id);
+
   final _ttDefaultsCache = <String, Map<String, Object?>>{};
   final _awgDefaultsCache = <String, Map<String, Object?>>{};
 
@@ -1263,25 +1328,45 @@ class VpnController extends ChangeNotifier {
     plans = [];
     await _profiles();
   });
+
+  /// The payload sent for [target]: VLESS and TrustTunnel say whether the
+  /// person agreed to the shared front (without the flag a job that needs
+  /// it is refused as a busy port; with `false` it is planned but not run).
+  Map<String, Object?> _withFront(
+    String target,
+    Map<String, Object?> payload,
+  ) => isAwgTarget(target)
+      ? payload
+      : {...payload, 'front': _frontConsent.containsKey(target)};
+
+  /// Whether [front] (a plan's `front`) may run: it needs no consent, or
+  /// the person agreed to exactly what it creates and moves.
+  bool _frontAgreed(String target, FrontJoinPlan? front) =>
+      front == null ||
+      !front.required ||
+      _frontConsent[target] == front.consentKey;
   RunnerRequest _planRequest(
     String target,
     String panel,
     Map<String, Object?> payload,
   ) => isTtTarget(target)
-      ? RunnerRequest.ttPlan(workspace.resourceWorkspaceId(target), payload)
+      ? RunnerRequest.ttPlan(
+          workspace.resourceWorkspaceId(target),
+          _withFront(target, payload),
+        )
       : isAwgTarget(target)
       ? RunnerRequest.awgPlan(workspace.resourceWorkspaceId(target), payload)
-      : RunnerRequest.vlessPlan(panel, payload);
+      : RunnerRequest.vlessPlan(panel, _withFront(target, payload));
   RunnerRequest _applyRequest(
     String target,
     String id,
     Map<String, Object?> payload,
     String fingerprint,
   ) => isTtTarget(target)
-      ? RunnerRequest.ttApply(id, payload, fingerprint)
+      ? RunnerRequest.ttApply(id, _withFront(target, payload), fingerprint)
       : isAwgTarget(target)
       ? RunnerRequest.awgApply(id, payload, fingerprint)
-      : RunnerRequest.vlessApply(id, payload, fingerprint);
+      : RunnerRequest.vlessApply(id, _withFront(target, payload), fingerprint);
   RunnerRequest _stateRequest(String target, String panel) => isTtTarget(target)
       ? RunnerRequest.ttState(workspace.resourceWorkspaceId(target))
       : isAwgTarget(target)
@@ -1998,6 +2083,14 @@ class VpnController extends ChangeNotifier {
         if (_preview(response, id) == null) {
           throw const FormatException('vpn_failed');
         }
+        // Sharing 443 through the front moves what serves clients now: only
+        // with the person's consent, never in a background pass.
+        final front = FrontJoinPlan.tryParse(_preview(response, id)!['front']);
+        if (!_frontAgreed(id, front)) {
+          frontQuestions[id] = front!;
+          throw const FormatException('front_confirm');
+        }
+        frontQuestions.remove(id);
         syncDiag('vpn_prepare target=$id plan=preview');
         return VpnPlan(
           id,
@@ -2271,7 +2364,11 @@ class VpnController extends ChangeNotifier {
     try {
       final authorized = jsonDecode(record['authorizedPayload'] as String);
       return canonicalJson(authorized) ==
-              canonicalJson(jsonDecode(pending['payload'] as String)) &&
+              canonicalJson(
+                withoutFrontFlag(
+                  jsonDecode(pending['payload'] as String) as Map,
+                ),
+              ) &&
           canonicalJson(authorized) ==
               canonicalJson(workspace.desired(id, connection.panelId));
     } catch (_) {
@@ -2426,6 +2523,14 @@ class VpnController extends ChangeNotifier {
           _planRequest(id, connection.panelId, payload),
           token,
         );
+        // A plan that now creates or moves more than the person agreed to
+        // waits for a new save and its own question.
+        if (!_frontAgreed(
+          id,
+          FrontJoinPlan.tryParse(_preview(preview, id)?['front']),
+        )) {
+          return false;
+        }
         final request = _applyRequest(
           id,
           operation(id)?.operationId ?? newVpnId(),
@@ -2501,7 +2606,7 @@ class VpnController extends ChangeNotifier {
           return true;
         }
         if (response.code == 'missing' && record['observingCancel'] != true) {
-          final payload = Map<String, Object?>.from(
+          final payload = withoutFrontFlag(
             jsonDecode(request.json['payload'] as String) as Map,
           );
           if (canonicalJson(payload) !=
@@ -2531,7 +2636,7 @@ class VpnController extends ChangeNotifier {
             'verifiedAt': DateTime.now().toUtc().toIso8601String(),
           };
           if (job.status == 'succeeded') {
-            final payload = Map<String, Object?>.from(
+            final payload = withoutFrontFlag(
               jsonDecode(request.json['payload'] as String) as Map,
             );
             final expected = vlessRevision(payload);
@@ -2569,7 +2674,11 @@ class VpnController extends ChangeNotifier {
             record = {
               ...record,
               'pending': null,
-              'appliedPayload': request.json['payload'],
+              'appliedPayload': jsonEncode(
+                withoutFrontFlag(
+                  jsonDecode(request.json['payload'] as String) as Map,
+                ),
+              ),
               'paused': false,
             };
             // Before the readback below makes the checks of [id] ready.
@@ -2988,7 +3097,10 @@ class VpnController extends ChangeNotifier {
           (id) => !observed.any(
             (o) =>
                 o['id'] == id &&
-                (o['confirmed'] == true || o['reason'] == 'probe_client'),
+                (o['confirmed'] == true ||
+                    o['reason'] == 'probe_client' ||
+                    // Moved by hand behind the front: shown, not resent.
+                    o['reason'] == 'front_moved'),
           ),
         )
         .length;

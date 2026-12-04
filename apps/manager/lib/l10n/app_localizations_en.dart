@@ -2421,6 +2421,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Install Certbot and its required dependencies';
 
   @override
+  String get ttAcmeThroughFront =>
+      'The Let\'s Encrypt check goes through the shared port on port 80.';
+
+  @override
   String get ttPreserveUsers =>
       'Existing users, passwords and untouched configuration fields are preserved.';
 
@@ -3791,6 +3795,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get vpnAdopt => 'Manage client access';
 
   @override
+  String get vpnAdoptSniRejected =>
+      'Clients with this profile will not connect: the inbound gives them an SNI that is not in its REALITY server names. Fix the SNI in the panel.';
+
+  @override
   String get vpnAdoptWarning =>
       'TunHub will manage access for its clients. Existing settings and users will be preserved.';
 
@@ -3940,6 +3948,14 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get connectionCleanupPending =>
       'Check interrupted. The server will remove temporary access automatically.';
+
+  @override
+  String get connectionAddressUnavailable =>
+      'The shared port does not hold the IP address of the form, so the check through port 443 there is not run.';
+
+  @override
+  String get connectionDeviceUnknown =>
+      'The server could not tell this device\'s address. This SNI belongs to a working resource on the shared port, so it is checked only from a known address, without touching its other clients.';
 
   @override
   String get connectionChanged =>
@@ -6795,4 +6811,262 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get sshGuardStale => 'Not checked now: the last known state';
+
+  @override
+  String get frontTitle => 'Shared port 443';
+
+  @override
+  String get frontSummary =>
+      'VLESS and TrustTunnel can share port 443 of one IP: the server tells them apart by the domain name (SNI) without decrypting traffic. Resources saved on 443 then join it.';
+
+  @override
+  String get frontEnabledSummary =>
+      'Port 443 is shared: connections go to the resource whose domain name (SNI) they ask for.';
+
+  @override
+  String get frontEnable => 'Enable';
+
+  @override
+  String get frontDisable => 'Remove shared port';
+
+  @override
+  String get frontDisableTitle => 'Remove the shared port?';
+
+  @override
+  String get frontDisableHelp =>
+      'HAProxy stops and frees ports 443 and 80. No resource works behind it now.';
+
+  @override
+  String get frontRemoveBody =>
+      'HAProxy stops and frees ports 443 and 80. The resources go back to their own IP:443 directly; client profiles do not change.';
+
+  @override
+  String get frontRemoveReturns => 'Back on their own port';
+
+  @override
+  String get frontRemoveQuic =>
+      'TrustTunnel QUIC does not come back by itself: turn it on in the resource form if you need it.';
+
+  @override
+  String frontRemoveCrowded(String addresses) {
+    return 'More than one resource works behind the shared port on $addresses. It can be removed when each IP has at most one: move the others to their own ports or delete them.';
+  }
+
+  @override
+  String frontRemoveMissing(String addresses) {
+    return 'IP $addresses is no longer on the server: its resource has nowhere to go back to. Change its IP in the resource form.';
+  }
+
+  @override
+  String frontRemoveBusy(String addresses) {
+    return 'Port 443 on $addresses is held by another service: the resource on every IP cannot go back to 0.0.0.0:443.';
+  }
+
+  @override
+  String get frontPackageMissing =>
+      'The HAProxy package was removed from the server: the shared port does not work. The next change of the shared port installs it again.';
+
+  @override
+  String get frontEdited =>
+      'The shared port files were edited on the server by hand. The app writes them again at the next change of the shared port.';
+
+  @override
+  String frontPending(String addresses) {
+    return 'New IP on the server: $addresses. The shared port takes 443 on it at the next change.';
+  }
+
+  @override
+  String get frontDrift =>
+      'The shared port differs from what the app set: its files, service or routes were changed on the server.';
+
+  @override
+  String get frontInactive =>
+      'The shared port service (HAProxy) is not running.';
+
+  @override
+  String get frontStateFailed => 'Could not read the shared port state.';
+
+  @override
+  String get frontGroupBusy =>
+      'Port 443 on this IP is held by another service: the shared port does not use it.';
+
+  @override
+  String frontGroupDirect(String names) {
+    return '$names uses 443 on this IP directly. It can move behind the shared port from its card.';
+  }
+
+  @override
+  String get frontGroupMissing => 'This IP is no longer on the server.';
+
+  @override
+  String get frontGroupEmpty =>
+      'No resources: connections are accepted and closed.';
+
+  @override
+  String frontServerNames(String names) {
+    return 'SNI: $names';
+  }
+
+  @override
+  String get frontBackendSilent =>
+      'Does not listen where the shared port sends it: it was changed outside the app.';
+
+  @override
+  String get frontDefault => 'Default';
+
+  @override
+  String get frontMakeDefault => 'Make default';
+
+  @override
+  String get frontDefaultHelp =>
+      'Connections with an unknown SNI go to the default resource.';
+
+  @override
+  String get frontDetails => 'Technical details';
+
+  @override
+  String get frontAcmePort => 'Certificates (ACME on port 80)';
+
+  @override
+  String get frontChoiceShared => 'Shared port 443';
+
+  @override
+  String frontChoiceSharedHint(String names) {
+    return '$names already uses 443 here. The server tells them apart by SNI.';
+  }
+
+  @override
+  String get frontChoiceSeparate => 'Separate port 8443';
+
+  @override
+  String get frontChoiceSeparateHint =>
+      'Clients connect to 8443; port 443 stays as it is.';
+
+  @override
+  String get frontRecommended => 'Recommended';
+
+  @override
+  String get frontBehind =>
+      'Behind the shared port: the server routes connections to it by SNI.';
+
+  @override
+  String frontBlockedSni(String name) {
+    return 'The shared port 443 is unavailable: $name uses the same SNI.';
+  }
+
+  @override
+  String get frontBlockedSniRouted =>
+      'The shared port 443 is unavailable: this SNI is already used on this IP.';
+
+  @override
+  String get frontBlockedForeign =>
+      'The shared port 443 is unavailable: another service holds 443 on this IP.';
+
+  @override
+  String get frontBlockedNotTls =>
+      'The shared port 443 is unavailable: only REALITY, TLS and TrustTunnel can share it.';
+
+  @override
+  String get frontQuicOff =>
+      'Behind the shared port QUIC is off: TrustTunnel works over TCP.';
+
+  @override
+  String get frontMoveWarning =>
+      'Clients\' port changes to 443: update their subscriptions after saving.';
+
+  @override
+  String get frontJoinTitle => 'Share port 443?';
+
+  @override
+  String get frontJoinBody =>
+      'Port 443 of this IP will be shared through HAProxy: the server routes connections by SNI without decrypting them.';
+
+  @override
+  String get frontJoinInstall =>
+      'HAProxy will be installed on the server; it also takes port 80 for certificates.';
+
+  @override
+  String get frontJoinMoves => 'Moves behind the shared port';
+
+  @override
+  String frontJoinQuic(String names) {
+    return 'QUIC turns off for $names: TrustTunnel keeps working over TCP.';
+  }
+
+  @override
+  String get frontJoinBreak =>
+      'Connections drop for a few seconds while the services restart.';
+
+  @override
+  String get frontJoinConfirm => 'Share';
+
+  @override
+  String get frontConfirmNeeded =>
+      'Port 443 is shared with another resource: the change waits for your confirmation. Save it again, or choose a separate port.';
+
+  @override
+  String get frontHintMove => 'Can move to 443 through the shared port.';
+
+  @override
+  String get frontHintAction => 'Move to 443';
+
+  @override
+  String get frontMoved =>
+      'Behind the shared port this resource no longer listens where connections are sent: it was changed outside the app (in 3x-ui).';
+
+  @override
+  String get frontSniConflict =>
+      'Two resources on this IP use the same SNI. Change the SNI of one of them.';
+
+  @override
+  String get frontAddressMissing =>
+      'The IP of the resource is not on the server.';
+
+  @override
+  String get frontPortBusy =>
+      'Port 443 is held by another service on every IP.';
+
+  @override
+  String get frontInUse =>
+      'Resources still work behind the shared port. Move them to their own ports first.';
+
+  @override
+  String get frontMissing => 'The server has no shared port.';
+
+  @override
+  String get frontUnsupported =>
+      'The HAProxy version on the server is too old for the shared port.';
+
+  @override
+  String get frontPackageFailed => 'Could not install HAProxy.';
+
+  @override
+  String get frontConfigFailed =>
+      'HAProxy did not accept the shared port settings; nothing was changed.';
+
+  @override
+  String get frontServiceFailed =>
+      'The shared port service did not start; the previous state was restored.';
+
+  @override
+  String get frontRollbackFailed =>
+      'The shared port failed and the previous state could not be fully restored. Check the server.';
+
+  @override
+  String get frontFailed => 'The shared port could not be changed.';
+
+  @override
+  String get frontPreparing => 'Preparing the shared port';
+
+  @override
+  String get frontInstalling => 'Installing HAProxy';
+
+  @override
+  String get frontConfiguring => 'Configuring the shared port';
+
+  @override
+  String get frontApplying => 'Moving resources behind the shared port';
+
+  @override
+  String get frontChecking => 'Checking connections through the shared port';
 }

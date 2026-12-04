@@ -30,6 +30,7 @@ String runnerJobTitle(AppLocalizations l, String kind) => switch (kind) {
   'egress_apply' => '${l.egressTitle} · ${l.activityApply}',
   'egress_access' => '${l.egressTitle} · ${l.activityServerAccess}',
   'relay_apply' => '${l.relayTitle} · ${l.activityApply}',
+  'front_apply' => '${l.frontTitle} · ${l.activityApply}',
   'apt_update' => '${l.aptTitle} · ${l.activityCheck}',
   'apt_upgrade' => '${l.aptTitle} · ${l.activityInstall}',
   'server_reboot' => l.serverReboot,

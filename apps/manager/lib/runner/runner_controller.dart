@@ -402,6 +402,14 @@ class RunnerController extends ChangeNotifier {
   /// state then.
   String? relayStateIssue;
 
+  /// The shared TLS front on 443 of this server, as last read
+  /// (`front_state`); null until read. Kept in memory only: it is read again
+  /// when a card or a form needs it.
+  TlsFrontState? front;
+
+  /// The code of the last failed `front_state`.
+  String? frontStateIssue;
+
   /// Relay inbounds of the connected panel.
   List<Map<String, dynamic>> get relayInbounds => [
     for (final entry in relay?['inbounds'] as List? ?? const [])
@@ -718,6 +726,8 @@ class RunnerController extends ChangeNotifier {
     egress = null;
     relay = null;
     relayStateIssue = null;
+    front = null;
+    frontStateIssue = null;
     panelVerifiedAt = null;
     panelIssue = null;
     activeComponent = null;
@@ -1308,6 +1318,7 @@ class RunnerController extends ChangeNotifier {
     String kind,
     String action, {
     Map<String, dynamic>? Function(RunnerResponse) result = _egressResult,
+    int count = 3,
   }) async {
     final plan = await remote.request(
       RunnerRequest.fromJson({
@@ -1328,7 +1339,7 @@ class RunnerController extends ChangeNotifier {
       'action': 'submit',
       'id': newVpnId(),
       'kind': kind,
-      'count': 3,
+      'count': count,
       'interval': 1,
       'payload': jsonEncode(payload),
       'fingerprint': fingerprint,
@@ -1380,6 +1391,55 @@ class RunnerController extends ChangeNotifier {
       relay = _publicRelay(result.relay!);
       relayStateIssue = null;
     }
+  }
+
+  Future<void> _readFront(
+    RunnerTransport remote,
+    CancellationToken token,
+  ) async {
+    final result = await remote.request(
+      RunnerRequest.fromJson({'version': 1, 'action': 'front_state'}),
+      token,
+      sudoPassword: password(),
+    );
+    token.check();
+    if (result.code != 'ok' || result.front?['observedHash'] is! String) {
+      frontStateIssue = result.code == 'ok' ? 'front_failed' : result.code;
+      return;
+    }
+    try {
+      front = TlsFrontState.fromJson(result.front!);
+      frontStateIssue = null;
+    } on Object {
+      frontStateIssue = 'front_failed';
+    }
+  }
+
+  /// Reads the shared TLS front again; [front] keeps the last state when it
+  /// fails.
+  Future<void> refreshFront() => requestAction(() async {
+    await _run((remote, token) async => _readFront(remote, token));
+  });
+
+  /// Plans and submits a `front_apply` with [payload] (see
+  /// [TlsFrontState.enablePayload] and its siblings). A change of the front
+  /// since it was read is a conflict.
+  Future<bool> applyFront(Map<String, Object?> payload) async {
+    var success = false;
+    await requestAction(() async {
+      await _run((remote, token) async {
+        success = await _submitEgress(
+          remote,
+          token,
+          payload,
+          'front_apply',
+          'front_plan',
+          result: (r) => r.front,
+          count: 5,
+        );
+      });
+    });
+    return success;
   }
 
   Future<void> refreshRelay() => requestAction(() async {
@@ -3482,6 +3542,9 @@ class RunnerController extends ChangeNotifier {
     if (job.kind == 'relay_apply' && job.terminal) {
       await _readRelay(remote, token);
       await _save();
+    }
+    if (job.kind == 'front_apply' && job.terminal) {
+      await _readFront(remote, token);
     }
     if (job.kind == 'protocol_remove' && job.status == 'succeeded') {
       await _discoverPanel(remote, token);

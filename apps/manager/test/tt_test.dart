@@ -69,7 +69,7 @@ class TtRemote extends fixtures.Remote {
             'workspaceId': p['workspaceId'],
             'spec': s,
             'confirmed': true,
-            'revision': vlessRevision(Map<String, Object?>.from(p)),
+            'revision': vlessRevision(withoutFrontFlag(p)),
             'publicKey': 'synthetic-public',
             'headerProtectionKey': 'synthetic-header',
             'clients': [

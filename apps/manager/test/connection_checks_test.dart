@@ -517,6 +517,24 @@ void main() {
       }
     });
 
+    test('the form address is sent and dialed instead of the host', () async {
+      final store = f.MemoryVpn(), probe = Probe(), r = TargetRemote(store);
+      final c = create(store, r, probe, 'one');
+      addTearDown(c.dispose);
+      await c.load();
+      await c.connections.checkRealityTarget(
+        serverId: 'one',
+        panelId: f.panel,
+        endpoint: '203.0.113.10',
+        target: 'alpha.example:443',
+        sni: 'alpha.example',
+        port: 443,
+        address: '203.0.113.7',
+      );
+      expect(r.payload?['address'], '203.0.113.7');
+      expect(probe.proxies.whereType<Map>().first['server'], '203.0.113.7');
+    });
+
     test('an invalid form port is not sent', () async {
       final store = f.MemoryVpn(), r = TargetRemote(store);
       final c = create(store, r, Probe(), 'one');
@@ -1619,6 +1637,33 @@ void main() {
       ),
       'Время ожидания ответа сервера истекло. Проверьте доступность порта и сервера.',
     );
+    // Runner v117: a working SNI on the shared port without the device's
+    // address is refused, not taken from every client.
+    expect(
+      connectionCheckMessage(
+        l,
+        ConnectionCheck(
+          status: ConnectionCheckStatus.notTested,
+          code: 'probe_device_unknown',
+          at: now,
+        ),
+      ),
+      l.connectionDeviceUnknown,
+    );
+    expect(l.connectionDeviceUnknown, startsWith('Сервер не определил адрес'));
+    // Runner v118: the form's IP is not on the shared port.
+    expect(
+      connectionCheckMessage(
+        l,
+        ConnectionCheck(
+          status: ConnectionCheckStatus.notTested,
+          code: 'probe_address_unavailable',
+          at: now,
+        ),
+      ),
+      l.connectionAddressUnavailable,
+    );
+    expect(l.connectionAddressUnavailable, startsWith('Общий порт не держит'));
   });
 
   testWidgets('ConnectionCheckView disables button when another check is busy', (

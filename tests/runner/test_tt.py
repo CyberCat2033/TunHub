@@ -42,12 +42,47 @@ class CredentialRuleTests(unittest.TestCase):
 class TrustTunnelTests(unittest.TestCase):
     def test_defaults_use_https_ports_and_do_not_require_udp(self):
         for free, expected, probes in (([True],443,[443]),([False,True],8443,[443,8443]),([False,False],443,[443,8443])):
-            with self.subTest(free=free),patch.object(tt,'prerequisites'),patch.object(tt,'available',side_effect=free) as probe:
+            with self.subTest(free=free),patch.object(tt,'prerequisites'),patch.object(tt,'available',side_effect=free) as probe,\
+                    patch.object(tt,'shareable',return_value=False):
                 value=tt.defaults(None)
                 self.assertEqual(value['port'],expected)
                 self.assertEqual(value['externalPort'],expected)
                 self.assertFalse(value['quic'])
                 self.assertEqual([c.args for c in probe.call_args_list],[('0.0.0.0',p) for p in probes])
+
+    def test_defaults_keep_443_when_it_can_be_shared(self):
+        # 443 held by the front or our own TLS resource is offered as the
+        # shared port, not a silent 8443 (stage 4 of the TLS front).
+        with patch.object(tt,'prerequisites'),patch.object(tt,'available',return_value=False) as probe,\
+                patch.object(tt,'shareable',return_value=True):
+            self.assertEqual(tt.defaults(None)['port'],443)
+            self.assertEqual([c.args for c in probe.call_args_list],[('0.0.0.0',443)])
+
+    def test_revision_ignores_the_front_consent_flag(self):
+        # The app computes the revision of its desired payload, which never
+        # carries the flag it adds to the request.
+        p=payload()
+        self.assertEqual(tt.payload_revision(p),tt.digest(p))
+        for flag in (True,False):
+            self.assertEqual(tt.payload_revision(dict(p,front=flag)),tt.digest(p))
+
+    def test_shareable_reads_front_and_own_tls_resources(self):
+        import front
+        with tempfile.TemporaryDirectory() as d:
+            s=Store(d)
+            try:
+                with patch.object(front,'load',return_value=None):
+                    self.assertFalse(tt.shareable(s))
+                    s.db.execute('INSERT INTO vless_resources VALUES (?,?)',('a'*32,json.dumps(dict(spec=dict(
+                        enabled=True,deleted=False,port=443,security='none')))))
+                    self.assertFalse(tt.shareable(s))  # Not TLS: the front cannot carry it.
+                    s.db.execute('INSERT INTO vless_resources VALUES (?,?)',('b'*32,json.dumps(dict(spec=dict(
+                        enabled=True,deleted=False,port=443,security='reality')))))
+                    self.assertTrue(tt.shareable(s))
+                with patch.object(front,'load',return_value=dict(groups=[])):
+                    self.assertTrue(tt.shareable(None))
+            finally:
+                s.close()
 
     def test_certificate_watcher_lock_queues_job_and_remains_cancellable(self):
         with tempfile.TemporaryDirectory() as d:
@@ -368,6 +403,48 @@ class CertificateTimerTests(unittest.TestCase):
                 cert.install_timer()
             self.assertEqual(error.exception.code, 'tt_conflict')
             self.assertEqual((self.units / 'tunhub-tt-certificates.service').read_bytes(), data)
+
+
+class VerifyServiceTests(unittest.TestCase):
+    def test_private_ca_without_strict_extensions_is_accepted(self):
+        # Python 3.13+ (Ubuntu 26.04) is strict by default; a private CA with
+        # a bare basicConstraints passed `openssl verify` at import and must
+        # not fail the restart check. Strict is forced here for older Pythons.
+        import hashlib, ssl, subprocess, threading
+        with tempfile.TemporaryDirectory() as directory:
+            d = Path(directory)
+            (d / 'ca.cnf').write_text('[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n'
+                                      '[dn]\nCN=Test CA\n[ext]\nbasicConstraints=CA:TRUE\n')
+            (d / 'leaf.cnf').write_text('[ext]\nsubjectAltName=DNS:tt.example\nextendedKeyUsage=serverAuth\n')
+            ec = ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes']
+            for args in (['req', '-x509', *ec, '-keyout', 'ca.key', '-out', 'ca.pem', '-days', '2', '-config', 'ca.cnf'],
+                         ['req', '-new', *ec, '-keyout', 'leaf.key', '-out', 'leaf.csr', '-subj', '/CN=tt.example'],
+                         ['x509', '-req', '-in', 'leaf.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-CAcreateserial',
+                          '-out', 'leaf.pem', '-days', '2', '-extfile', 'leaf.cnf', '-extensions', 'ext']):
+                subprocess.run(['openssl', *args], cwd=directory, check=True, capture_output=True, timeout=30)
+            server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server.load_cert_chain(str(d / 'leaf.pem'), str(d / 'leaf.key'))
+            listener = socket.socket(); listener.bind(('127.0.0.1', 0)); listener.listen(4)
+            self.addCleanup(listener.close)
+
+            def serve():
+                while True:
+                    try: conn, _ = listener.accept()
+                    except OSError: return
+                    try: server.wrap_socket(conn, server_side=True).close()
+                    except (OSError, ssl.SSLError): conn.close()
+            threading.Thread(target=serve, daemon=True).start()
+            original = ssl.create_default_context
+
+            def strict_default(*args, **kwargs):
+                context = original(cafile=str(d / 'ca.pem'))
+                context.verify_flags |= ssl.VERIFY_X509_STRICT
+                return context
+            der = ssl.PEM_cert_to_DER_cert((d / 'leaf.pem').read_text())
+            with patch.object(cert, 'active', return_value=True), \
+                    patch.object(cert.ssl, 'create_default_context', strict_default):
+                cert.verify_service('tt.service', '127.0.0.1', listener.getsockname()[1], 'tt.example',
+                                    hashlib.sha256(der).hexdigest())
 
 
 class CertificateGenerationTests(unittest.TestCase):

@@ -27,6 +27,7 @@ final class RealityCheckInbound {
     this.stream = const {},
     this.resource = '',
     this.lends = false,
+    this.address = '',
   });
 
   /// The form's listen port; null while it is not a port.
@@ -43,12 +44,30 @@ final class RealityCheckInbound {
   /// connections drop for the check.
   final bool lends;
 
+  /// The IP address the inbound will be reached at, from the form; '' when
+  /// it names none (the server's host is dialed then).
+  final String address;
+
+  /// [host] when it is an IP address other than a wildcard, else ''.
+  static String ipAddress(String host) {
+    if (host == '0.0.0.0' || host == '::') return '';
+    for (final parse in [Uri.parseIPv4Address, Uri.parseIPv6Address]) {
+      try {
+        parse(host);
+        return host;
+      } on FormatException {
+        // Not this family.
+      }
+    }
+    return '';
+  }
+
   /// What the check asks the server for at [place]: a high port keeps the
   /// transport and names no port or inbound.
   RealityCheckInbound at(RealityCheckPort place) =>
       place == RealityCheckPort.inbound && port != null
       ? this
-      : RealityCheckInbound(stream: stream);
+      : RealityCheckInbound(stream: stream, address: address);
 }
 
 /// What a connection check of this session ended with, as shown in place.
