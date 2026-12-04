@@ -394,6 +394,37 @@ class FrontRemovalTests(FrontTtCase):
         self.assertEqual(sorted(self.front_map(A)), ['tt.example', 'v1.example'])
         self.assertEqual(self.row(V1)['listen'], '127.0.0.1')
 
+    def test_an_adopted_inbound_stays_confirmed_after_the_removal(self):
+        # The removal rewrites the adopted row: its saved observation follows,
+        # so the next VLESS job takes the row as its own, not a foreign edit.
+        import base64
+        import managed_existing
+        from vless import state
+        stream = dict(network='tcp', security='reality', realitySettings=dict(
+            show=False, target='ext.example:443', serverNames=['ext.example'], shortIds=['ab'],
+            privateKey=base64.urlsafe_b64encode(b'k' * 32).decode().rstrip('='), settings=dict(publicKey='')))
+        self.api.rows.append(dict(id=50, remark='external', enable=True, listen='', port=443, protocol='vless',
+                                  expiryTime=0, tag='inbound-443', settings=json.dumps(dict(clients=[], decryption='none')),
+                                  streamSettings=json.dumps(stream), sniffing='{}'))
+        self.api.bind()
+        r = dict(id='c' * 32, name='Imported', enabled=True, deleted=False, endpoint=A, port=443, externalPort=443,
+                 transport='tcp', security='reality',
+                 adoption=dict(sourceId='50', observedHash='0' * 64, panelId='b' * 32, panelPort=2053))
+        r['adoption']['observedHash'] = managed_existing.adapter('vless').snapshot(
+            self.store, self.payload(r), r)['fingerprint']
+        with patch('vless.command', return_value=b'x' * 44):
+            self.apply(self.payload(r), 1)
+            v1 = resource(V1, A, 'v1.example')
+            self.apply(self.payload(r, v1, confirm=True), 2)  # V1 moves it behind a new front.
+            self.assertEqual(next(x for x in self.api.rows if x['id'] == 50)['listen'], '127.0.0.1')
+            self.apply(self.payload(r, dict(v1, enabled=False, deleted=True)), 3)  # It is alone again.
+            self.assertEqual(self.front_job(dict(enabled=False), 4)['status'], 'succeeded')
+            self.api.bind()
+            row = next(x for x in self.api.rows if x['id'] == 50)
+            self.assertEqual((row['listen'], row['port']), ('0.0.0.0', 443))
+            self.assertTrue(all(x['confirmed'] for x in state(self.store, 'b' * 32)))
+            self.apply(self.payload(dict(r, name='Renamed'), dict(v1, enabled=False, deleted=True)), 5)
+
     def test_two_resources_in_a_group_keep_the_front(self):
         self.apply(self.moved()[2], 2)  # The wildcard W shares A with V1.
         removal = self.front_state()['removal']

@@ -1,6 +1,6 @@
 {
   "version": 118,
-  "release": "149082120a93502c2ed20ea5d1149020d0f3347f429b1c1adb3bcdedb36dfd41",
+  "release": "6e3e2c2942cd71352376600f608cbf4124aa4e63633b00cfbb8f58ae272fbcc8",
   "hashes": {
     "apt.py": "7e321c6b2fbc1fcebaa298ede835a8fc807fbd295dba5ee260d5d57a6138317d",
     "awg.py": "15bc8ac0b5c703fd9c61580cf386523f3bd03cd4b91884211822dda62c90ecc0",
@@ -59,7 +59,7 @@
     "upgrade_probe.py": "ec1b081ecfd993a8bfb53c7085d2a4aaf8a5bc7caa35c1fb5ffbcfddc1f3c8d8",
     "vless.py": "605f31a21aa167ef94f1a83b24e30983f4cda02bf91950f49a2ee7bb33440cb5",
     "vless_contract.py": "67014848dd19a0426e218e57526410456f9cc58999571a88db3800e7b4d84f06",
-    "vless_front.py": "b2097964195b12fe011acfe28ee289481e7d054d43216958f5ee23f617d6ef41",
+    "vless_front.py": "e63c36b5b3bfc442a6a042388726a174f8424dbbf84670cb3a5476f51651a133",
     "xray_transaction.py": "b4a889057fef07278ba05b03af6f74906f2447b8a7a9ef8dbe6efc309a803375",
     "xray_upgrade_release.py": "2f1475ec2d7687f2681c0c09bd004dfbbfbdf4c523016220eed3a443d8f782b9"
   }

@@ -315,12 +315,12 @@ def _converge(store, items, wanted):
 
 def _observed(store, api, rows):
     """The registry's last observation of rows this module wrote: the next
-    VLESS plan takes them as ours, not as a foreign edit. Adopted rows keep
-    their own fingerprints (managed_existing)."""
+    VLESS plan takes them as ours, not as a foreign edit. Adopted rows too:
+    managed_existing saves the same point-readback digest."""
     saved = owned_rows(store)
     for rid, row in sorted(rows.items()):
         record = saved.get(rid)
-        if record is None or record.get('adopted') or not record.get('observedHash'):
+        if record is None or not record.get('observedHash'):
             continue
         detail = api.call('/panel/api/inbounds/get/%d' % row['id'])
         if not isinstance(detail, dict) or detail.get('id') != row['id']:
