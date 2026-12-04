@@ -6908,6 +6908,12 @@ abstract class AppLocalizations {
   /// **'Check interrupted. The server will remove temporary access automatically.'**
   String get connectionCleanupPending;
 
+  /// No description provided for @connectionDeviceUnknown.
+  ///
+  /// In en, this message translates to:
+  /// **'The server could not tell this device\'s address. This SNI belongs to a working resource on the shared port, so it is checked only from a known address, without touching its other clients.'**
+  String get connectionDeviceUnknown;
+
   /// No description provided for @connectionChanged.
   ///
   /// In en, this message translates to:

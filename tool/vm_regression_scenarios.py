@@ -3424,6 +3424,245 @@ def tls_front_tt(ctx, vm, mutation=None):
             bridge.wait(10)
 
 
+def tls_front_probe(ctx, vm, mutation=None):
+    """Stage 5 of the shared TLS front: REALITY target checks of 443 go
+    through it. The temporary inbound listens on loopback and the front
+    lends it a runtime route; the working inbound behind the front is never
+    lent. A held connection of the working inbound survives each check. A new
+    SNI is a map route (other clients keep passing meanwhile); the working SNI
+    is limited to the device's address (read from SSH_CONNECTION): the device
+    reaches the check, a connection from another address of the guest the
+    working inbound. Without the device's address the working SNI is
+    refused. The route goes with the lease, at the lease's expiry (watchdog)
+    and, as a backstop, by the daemon's sweep.
+
+    The device here is the guest's address A: Mihomo reaches the front
+    through an SSH tunnel whose far end connects from A, so the checks run
+    the RPC with SSH_CONNECTION naming A, as the app's SSH session would name
+    its own address."""
+    disk = _ensure_protocols_disk(ctx, vm)
+    meta = _load_meta()
+    vm.start(lib.new_overlay('tls-front-probe', disk))
+    version = ctx.bundle['version']
+    ca_crt = lib.BASE / 'protocols-tls/ca.crt'
+    bridge, tunnels, working = None, [], None
+    try:
+        bridge = _guest_proxy(ctx)
+        remote('for f in /etc/apt/sources.disabled/*.sources; do [ -e "$f" ] && mv "$f" /etc/apt/sources.list.d/; done; '
+               '[ -e /etc/apt/sources.disabled/sources.list ] && mv /etc/apt/sources.disabled/sources.list /etc/apt/; true')
+        device = remote("ip -o -4 route show default | awk '{print $5; exit}'").stdout.decode().strip()
+        other = remote("ip -4 -o route get 10.0.2.2 | sed -n 's/.* src \\([0-9.]*\\).*/\\1/p'").stdout.decode().strip()
+        remote('ip addr add %s/32 dev %s' % (FRONT_A, device))
+        remote("grep -q ' vless.test$' /etc/hosts || echo '10.0.2.2 vless.test' >> /etc/hosts; "
+               "grep -q ' p.vless.test$' /etc/hosts || echo '10.0.2.2 p.vless.test' >> /etc/hosts")
+        proc, local = _ssh_tunnel(FRONT_A)
+        tunnels.append(proc)
+        raw = next(s for s in meta['vless_specs'] if s['id'] == VLESS_RAW_ID)
+
+        def spec(rid, listen, sni):
+            return dict(raw, id=rid, name='Front ' + rid[-1], listen=listen, port=443, endpoint='127.0.0.1',
+                        externalPort=local, sni=sni, target=raw['target'])
+
+        def submit(resources, label, front=None):
+            payload = dict(version=1, workspaceId=WORKSPACE, panelId=PANEL_ID, users=VLESS_USERS,
+                           resources=meta['vless_specs'] + resources)
+            if front is not None:
+                payload['front'] = front
+            plan = ctx.rpc(dict(version=1, action='vless_plan', id=PANEL_ID, payload=json.dumps(payload)))
+            ctx.check(plan.get('code') == 'ok', label + '_planned')
+            job = ctx.rpc.run_job(dict(version=1, action='submit', id=secrets.token_hex(16), kind='vless_apply',
+                                       count=len(payload['resources']) + 2, interval=1, payload=json.dumps(payload),
+                                       fingerprint=plan.get('vlessPlan', {}).get('fingerprint')), timeout=900)
+            ctx.check(job['status'] == 'succeeded', label + '_applied')
+            if job['status'] != 'succeeded':
+                print('vless_apply:', job['status'], lib.codes(job)[-3:], flush=True)
+
+        def rpc_as(request, peer):
+            """The RPC with the SSH session the app's would have (None: run
+            outside any SSH session, by systemd)."""
+            command = ctx.rpc.command
+            if peer is None:
+                command = 'systemd-run --quiet --pipe --wait --collect ' + command
+            else:
+                command = "SSH_CONNECTION='%s 40000 %s 22' %s" % (peer, FRONT_A, command)
+            result = remote(command, json.dumps(request).encode(), timeout=120, check=False)
+            try:
+                return json.loads(result.stdout)
+            except ValueError:
+                return dict(code='rpc_unparsable')
+
+        def begin(lease, sni, peer=FRONT_A):
+            return rpc_as(dict(version=1, action='probe_begin', id=lease, payload=json.dumps(dict(
+                protocol='reality_target', panel=PANEL_ID, target='%s:29443' % sni, sni=sni, port=443,
+                resource=FRONT_V1, workspace=WORKSPACE))), peer)
+
+        def runtime():
+            return _front(ctx).get('runtime')
+
+        def stot():
+            """Sessions per backend of the running front."""
+            text = _front_call(ctx, "front.admin('show stat')")
+            counts = {}
+            for line in text.splitlines():
+                fields = line.split(',')
+                if len(fields) > 7 and fields[1] == 'BACKEND':
+                    counts[fields[0]] = int(fields[7] or 0)
+            return counts
+
+        def check_probe(access, label):
+            observed = access['observation']
+            ctx.check((observed['spec']['endpoint'], observed['spec']['port'], observed['spec']['externalPort'])
+                      == (FRONT_A, 443, 443), label + '_observation_names_443')
+            # As the app dials it: the server's address on 443 (here A's tunnel).
+            probe_spec = dict(raw, id=observed['id'], name='REALITY target check', port=443, endpoint='127.0.0.1',
+                              externalPort=local, target=observed['spec']['target'], sni=observed['spec']['sni'])
+            probe_ws = _probe_workspace(probe_spec, dict(observed, workspaceId=WORKSPACE, spec=probe_spec), access['user'])
+            tcp, _ = lib.check_proxy_traffic(probe_ws, access['user']['id'], probe_spec['id'], ca_crt,
+                                             lib.fixture('mihomo'), ctx.run_dir / ('mihomo-' + ctx.name) / label,
+                                             retries=POSITIVE_RETRIES, download=100 * 1024)
+            ctx.check(tcp, label + '_passes_with_100kb')
+
+        def holds(sock, label):
+            """A connection opened through the working inbound before a check
+            still carries a request after it."""
+            try:
+                sock.sendall(b'GET / HTTP/1.0\r\nHost: 10.0.2.2\r\n\r\n')
+                data = b''
+                while b'tunhub-vless-tcp-fixture' not in data:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                ok = b'tunhub-vless-tcp-fixture' in data
+            except OSError:
+                ok = False
+            finally:
+                sock.close()
+            ctx.check(ok, label + '_held_connection_survives')
+
+        def fresh(label):
+            sock, _ = lib._socks5(mixed, 1, '10.0.2.2', 29880, timeout=10)
+            holds(sock, label + '_new')
+
+        def handshake_from(source, sni):
+            """A TLS handshake to A:443 from another address of the guest."""
+            return python('import socket, ssl\n'
+                          's = socket.create_connection((%r, 443), timeout=10, source_address=(%r, 0))\n'
+                          'c = ssl.create_default_context(); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE\n'
+                          'c.wrap_socket(s, server_hostname=%r).close()\nprint("ok")\n' % (FRONT_A, source, sni),
+                          check=False).stdout.decode().strip() == 'ok'
+
+        w = spec(FRONT_W, '0.0.0.0', 'w.vless.test')
+        v1 = spec(FRONT_V1, FRONT_A, 'vless.test')
+        with lib.EchoFixtures(lib.BASE / 'protocols-tls'):
+            submit([w], 'wildcard_direct')
+            submit([w, v1], 'merged', front=True)
+            ctx.check(active('tunhub-front'), 'front_started')
+            row = _front_row(version, FRONT_V1)
+            backend = 'tunhub_b%d' % row['port']
+            observed = ctx.rpc(dict(version=1, action='vless_state', id=PANEL_ID))['vlessState']
+            tt = ctx.rpc(dict(version=1, action='tt_state', id=WORKSPACE))['tt']['resources']
+            awg = ctx.rpc(dict(version=1, action='awg_state', id=WORKSPACE))['awgState']
+            ws = _compiler_workspace(meta['vless_specs'] + [w, v1], observed, meta['tt_spec'], tt, meta['awg_spec'], awg)
+            work_dir = ctx.run_dir / ('mihomo-' + ctx.name) / 'working'
+            work_dir.mkdir(parents=True, exist_ok=True)
+            mixed, config = lib.compile_mihomo_config(ws, USERS[0]['id'], FRONT_V1, ca_crt, work_dir)
+            working = subprocess.Popen([str(lib.fixture('mihomo')), '-d', str(work_dir), '-f', str(config)],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       env={**os.environ, 'SSL_CERT_FILE': str(ca_crt)})
+            for _ in range(50):
+                try:
+                    with socket.create_connection(('127.0.0.1', mixed), timeout=.2):
+                        break
+                except OSError:
+                    time.sleep(.1)
+            fresh('before')
+
+            # 1. A new SNI: a map route; the working inbound is not lent.
+            held, _ = lib._socks5(mixed, 1, '10.0.2.2', 29880, timeout=10)
+            lease = secrets.token_hex(16)
+            response = begin(lease, 'p.vless.test')
+            ctx.check(response.get('code') == 'ok', 'new_sni_begin_ok')
+            if response.get('code') == 'ok':
+                entry = (runtime() or [{}])[0]
+                ctx.check(entry.get('sni') == 'p.vless.test' and 'src' not in entry, 'new_sni_map_route')
+                probe_row = [r for r in _panel_rows(version, 'TunHub:probe:')]
+                ctx.check(len(probe_row) == 1 and probe_row[0]['port'] not in (443, row['port']), 'loopback_probe_inbound')
+                ctx.check(_front_row(version, FRONT_V1) == row, 'working_inbound_not_lent')
+                check_probe(response['connectionProbe'], 'new_sni')
+                fresh('during_new_sni')
+            end = ctx.rpc(dict(version=1, action='probe_end', id=lease))
+            ctx.check(end.get('code') == 'ok' and end['connectionProbe']['closed'], 'new_sni_end_ok')
+            state = _front(ctx)
+            actual = dict(map(tuple, next(g for g in state['groups'] if g['address'] == FRONT_A).get('actual') or []))
+            ctx.check(runtime() == [] and 'p.vless.test' not in actual and not state.get('drift'), 'new_sni_route_removed')
+            ctx.check(_panel_rows(version, 'TunHub:probe:') == [], 'new_sni_inbound_removed')
+            holds(held, 'new_sni')
+
+            # 2. The working SNI: only the device's address takes the route.
+            held, _ = lib._socks5(mixed, 1, '10.0.2.2', 29880, timeout=10)
+            lease = secrets.token_hex(16)
+            response = begin(lease, 'vless.test')
+            ctx.check(response.get('code') == 'ok', 'same_sni_begin_ok')
+            if response.get('code') == 'ok':
+                entry = (runtime() or [{}])[0]
+                ctx.check(entry.get('sni') == 'vless.test' and entry.get('src') == FRONT_A, 'same_sni_limited_to_device')
+                state = _front(ctx)
+                actual = dict(map(tuple, next(g for g in state['groups'] if g['address'] == FRONT_A).get('actual') or []))
+                ctx.check(actual.get('vless.test') == backend and not state.get('drift'), 'same_sni_map_untouched')
+                check_probe(response['connectionProbe'], 'same_sni')
+                before = stot()
+                reached = handshake_from(other, 'vless.test')
+                after = stot()
+                ctx.check(reached and after.get(backend, 0) > before.get(backend, 0)
+                          and after.get('tunhub_p0') == before.get('tunhub_p0'), 'other_address_reaches_working_inbound')
+                print('  other address %s; sessions %s -> %s' % (other, before.get(backend), after.get(backend)), flush=True)
+            end = ctx.rpc(dict(version=1, action='probe_end', id=lease))
+            ctx.check(end.get('code') == 'ok' and end['connectionProbe']['closed'], 'same_sni_end_ok')
+            ctx.check(runtime() == [] and not _front(ctx).get('drift'), 'same_sni_route_removed')
+            holds(held, 'same_sni')
+            fresh('after_same_sni')
+
+            # 3. No SSH session to read the device from: the working SNI is refused.
+            lease = secrets.token_hex(16)
+            response = begin(lease, 'vless.test', peer=None)
+            ctx.check(response.get('code') == 'probe_device_unknown', 'unknown_device_refused')
+            ctx.check(runtime() == [] and _panel_rows(version, 'TunHub:probe:') == [], 'unknown_device_changes_nothing')
+            ctx.rpc(dict(version=1, action='probe_end', id=lease))
+
+            # 4. Expiry: the lease's watchdog removes the route with the inbound.
+            lease = secrets.token_hex(16)
+            response = begin(lease, 'p.vless.test')
+            ctx.check(response.get('code') == 'ok' and len(runtime() or []) == 1, 'expiry_begin_ok')
+            python("import json, os, time\nfrom pathlib import Path\n"
+                   "p = Path('/var/lib/tunhub-runner/connectivity-probes/%s.json')\n"
+                   "info = json.loads(p.read_text()); info['expires'] = time.time() - 1\n"
+                   "t = p.with_name(p.name + '.tmp'); t.write_text(json.dumps(info)); os.chmod(t, 0o600); os.replace(t, p)\n"
+                   % lease)
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline and (runtime() or _panel_rows(version, 'TunHub:probe:')):
+                time.sleep(2)
+            ctx.check(runtime() == [] and _panel_rows(version, 'TunHub:probe:') == [], 'watchdog_removes_route_at_expiry')
+            # The daemon's sweep: a route whose lease never cleaned up.
+            _front_call(ctx, "front.runtime_add(%r, 'ttl.vless.test', %d, ttl=1)" % (FRONT_A, row['port']))
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline and runtime():
+                time.sleep(3)
+            state = _front(ctx)
+            ctx.check(state.get('runtime') == [] and not state.get('drift'), 'daemon_sweeps_expired_route')
+            fresh('end')
+    finally:
+        if working is not None:
+            working.terminate()
+            working.wait(10)
+        for proc in tunnels:
+            proc.terminate()
+            proc.wait(10)
+        if bridge is not None:
+            bridge.terminate()
+            bridge.wait(10)
+
+
 SCENARIOS = {
     'runner_upgrade': dict(run=runner_upgrade, timeout=900,
                            mutations={'installer_drops_jobs_db': 'upgrade_preserves_old_job'}),
@@ -3480,6 +3719,7 @@ SCENARIOS = {
     'tls_front': dict(run=tls_front, timeout=1500, mutations={}),
     'tls_front_vless': dict(run=tls_front_vless, timeout=2400, mutations={}),
     'tls_front_tt': dict(run=tls_front_tt, timeout=2400, mutations={}),
+    'tls_front_probe': dict(run=tls_front_probe, timeout=2400, mutations={}),
     # Measurement only (--only xray_cold_start), not part of the default order.
     'xray_cold_start': dict(run=xray_cold_start, timeout=1500, mutations={}),
 }
@@ -3487,4 +3727,4 @@ ORDER = ['runner_upgrade', 'runner_incidents', 'ssh_guard_fresh', 'ssh_guard_swi
          'ssh_guard_removed', 'ssh_guard_ports', 'ssh_guard_interrupt', 'ssh_guard_queue', 'protocols', 'inbound_isolation', 'tt_metrics_upgrade', 'tt_certificate_takeover', 'tt_listen_move', 'reality_target', 'reality_target_lend',
          'vless_hot_clients', 'inbound_readiness', 'tt_component_update', 'tt_update_rollback', 'awg_update_rollback',
          'tt_update_window', 'awg_update_window',
-         'tls_front', 'tls_front_vless', 'tls_front_tt', 'upgrade_rollback', 'reboot']
+         'tls_front', 'tls_front_vless', 'tls_front_tt', 'tls_front_probe', 'upgrade_rollback', 'reboot']

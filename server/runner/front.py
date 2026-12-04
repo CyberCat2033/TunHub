@@ -15,8 +15,9 @@ Minimum: HAProxy 2.0 (Ubuntu 20.04). Only what 2.0 has is used: the
 ``req.ssl_hello_type``/``req.ssl_sni`` fetches, the ``lower`` and
 ``map(<file>,<default>)`` converters, ``errorfile`` for the static answer
 (``http-request return`` came in 2.2) and the runtime commands ``show map``,
-``add map``, ``del map``, ``set server ... addr ... port`` and ``enable`` /
-``disable server`` (dynamic servers came in 2.4).
+``add map``, ``del map``, ``show acl``, ``add acl``, ``clear acl``, ``set
+server ... addr ... port`` and ``enable`` / ``disable server`` (dynamic
+servers came in 2.4).
 
 Map scheme (fixed; later stages and the app rely on it):
 - One map file per group, named after the address: ``g4_203_0_113_5`` for
@@ -29,6 +30,13 @@ Map scheme (fixed; later stages and the app rely on it):
   for temporary routes (probes), ``tunhub_acme``/``tunhub_stub`` on port 80.
 - The group's default (unknown SNI, no SNI, an SNI HAProxy cannot parse) is
   the map's default argument and the frontend's default_backend.
+- A runtime route limited to one source address (a probe with the SNI of a
+  route of its group: only the device takes the probe, every other client
+  keeps reaching the resource) is no map entry: each frontend has, ahead of
+  its map, one rule per slot ``use_backend tunhub_p<n> if`` the SNI is in
+  ``<group>.p<n>-sni.acl`` and the source in ``<group>.p<n>-src.acl``. The
+  files are empty but for a live route; the runtime API fills and clears
+  them (``add acl``/``clear acl``) without a reload.
 
 A ClientHello split into several TLS records is not parsed by HAProxy 2.0
 when the SNI is past the first record: such a client takes the group's
@@ -40,7 +48,8 @@ helpers under the front lock):
   (address, default, routes with id/kind/serverNames/port); bound: the
   addresses the front listens on for 443 and 80; busy: addresses left to a
   foreign listener; runtime: temporary routes (address, sni, slot, port,
-  expires). observedHash covers everything but runtime.
+  expires, and src for a route limited to one source). observedHash covers
+  everything but runtime.
 """
 import contextlib
 import fcntl
@@ -508,8 +517,23 @@ def map_entries(group, runtime):
         for name in route['serverNames']:
             entries[name] = backend(route)
     for entry in runtime:
-        if entry['address'] == group['address']:
+        if entry['address'] == group['address'] and not entry.get('src'):
             entries[entry['sni']] = 'tunhub_p%d' % entry['slot']
+    return entries
+
+
+def acl_path(address, slot, kind, root=None):
+    """The pattern file of a slot's source-limited rule: kind sni or src."""
+    return (ROOT if root is None else root) / 'maps' / ('%s.p%d-%s.acl' % (group_name(address), slot, kind))
+
+
+def acl_entries(address, runtime):
+    """{acl path: the patterns it holds} of every slot of ``address``."""
+    entries = {acl_path(address, slot, kind): set() for slot in range(SLOTS) for kind in ('sni', 'src')}
+    for entry in runtime:
+        if entry['address'] == address and entry.get('src'):
+            entries[acl_path(address, entry['slot'], 'sni')].add(entry['sni'])
+            entries[acl_path(address, entry['slot'], 'src')].add(entry['src'])
     return entries
 
 
@@ -557,8 +581,15 @@ def render(state, root=None):
         lines += ['frontend tls_' + name,
                   '    bind ' + bind(group['address'], TLS_PORT),
                   '    tcp-request inspect-delay 5s',
-                  '    tcp-request content accept if { req.ssl_hello_type 1 }',
-                  '    use_backend %%[req.ssl_sni,lower,map(%s,%s)]' % (path, fallback),
+                  '    tcp-request content accept if { req.ssl_hello_type 1 }']
+        live = acl_entries(group['address'], runtime)
+        for slot in range(SLOTS):
+            sni, src = (acl_path(group['address'], slot, kind, root) for kind in ('sni', 'src'))
+            for kind, acl in (('sni', sni), ('src', src)):
+                patterns = live[acl_path(group['address'], slot, kind)]
+                files[acl] = ''.join('%s\n' % p for p in sorted(patterns)).encode()
+            lines.append('    use_backend tunhub_p%d if { req.ssl_sni,lower -m str -f %s } { src -f %s }' % (slot, sni, src))
+        lines += ['    use_backend %%[req.ssl_sni,lower,map(%s,%s)]' % (path, fallback),
                   '    default_backend ' + fallback,
                   '']
     stub = root / 'stub.http'
@@ -669,6 +700,16 @@ def admin(command, timeout=5):
         client.close()
 
 
+def actual_acl(path):
+    """The live patterns of one ACL file as the running HAProxy holds them."""
+    patterns = set()
+    for line in admin('show acl %s' % path).splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0].startswith('0x'):
+            patterns.add(fields[1])
+    return patterns
+
+
 def actual_map(address):
     """The live SNI map of ``address`` as the running HAProxy holds it."""
     entries = {}
@@ -700,11 +741,16 @@ def _read(path):
     return path.read_bytes().decode('utf-8')  # Not read_text: stub.http keeps its CRLF.
 
 
+def pattern_files():
+    """The maps and ACL pattern files the front owns."""
+    return list(MAPS.glob('*.map')) + list(MAPS.glob('*.acl'))
+
+
 def snapshot():
     """The front's files and service as they are now, for a rollback."""
     maps = {}
     if MAPS.is_dir():
-        for path in sorted(MAPS.glob('*.map')):
+        for path in sorted(pattern_files()):
             maps[path.name] = _read(path)
     state = _read(STATE)
     return dict(config=_read(CONFIG), stub=_read(STUB), unit=_read(UNIT), maps=maps,
@@ -727,7 +773,7 @@ def write_files(files, unit=UNIT_TEXT):
         if path.parent == MAPS:
             wanted.add(path.name)
         _write(path, data)
-    for path in MAPS.glob('*.map'):
+    for path in pattern_files():
         if path.name not in wanted:
             path.unlink()
     if config is not None:
@@ -790,6 +836,9 @@ def observe(state):
     for group in served(state):
         try:
             if actual_map(group['address']) != map_entries(group, state.get('runtime', [])):
+                problems.append('map')
+            elif any(actual_acl(path) != patterns
+                     for path, patterns in acl_entries(group['address'], state.get('runtime', [])).items()):
                 problems.append('map')
         except FrontError:
             problems.append('api')
@@ -904,21 +953,38 @@ def public(store=None):
 # ------------------------------------------------------------------ runtime routes
 
 
-def runtime_add(address, sni, port, ttl=RUNTIME_TTL, now=None):
+def runtime_add(address, sni, port, ttl=RUNTIME_TTL, now=None, src=None):
     """A temporary route without a reload: ``sni`` on ``address`` goes to
     127.0.0.1:``port`` through a free slot backend. It survives a reload
     (the config is rendered with live runtime routes) and ends with
-    runtime_remove or at sweep after ``ttl``. Returns the slot."""
+    runtime_remove or at sweep after ``ttl``. Returns the slot.
+
+    Without ``src`` the route is a map entry and ``sni`` must be free in the
+    group. With ``src`` (one address) only connections from it take the
+    route, through the slot's ACL rule ahead of the map: ``sni`` may be a
+    route's own name, whose other clients keep reaching the resource.
+
+    Repeating the call for the same route (a crash after it, before the
+    caller recorded it) returns its slot once the live state shows it."""
     address = _address(address)
     sni = sni.lower() if isinstance(sni, str) else ''
     if not NAME.fullmatch(sni) or type(port) is not int or not 1024 <= port <= 65535:
         raise FrontError('invalid')
+    if src is not None:
+        src = _address(src)
     with lock():
         state = load()
         if state is None or address not in state['bound']['tls'] or not unit_active():
             raise FrontError('front_missing')
         group = next(g for g in served(state) if g['address'] == address)
-        if sni in map_entries(group, state['runtime']):
+        same = next((e for e in state['runtime'] if (e['address'], e['sni']) == (address, sni)), None)
+        if same is not None and same['port'] == port and same.get('src') == src:
+            if _live(same):
+                return same['slot']
+            _drop(same)
+            state['runtime'].remove(same)
+            save(state)
+        elif same is not None or src is None and sni in map_entries(group, state['runtime']):
             raise FrontError('front_sni_conflict')
         used = {e['slot'] for e in state['runtime']}
         slot = next((s for s in range(SLOTS) if s not in used), None)
@@ -926,6 +992,8 @@ def runtime_add(address, sni, port, ttl=RUNTIME_TTL, now=None):
             raise FrontError('front_busy')
         entry = dict(address=address, sni=sni, slot=slot, port=port,
                      expires=int((now if now is not None else time.time()) + ttl))
+        if src is not None:
+            entry['src'] = src
         # Recorded first: a crash after the live change still has it swept.
         state['runtime'].append(entry)
         save(state)
@@ -933,8 +1001,15 @@ def runtime_add(address, sni, port, ttl=RUNTIME_TTL, now=None):
         try:
             admin('set server %s addr 127.0.0.1 port %d' % (name, port))
             admin('enable server %s' % name)
-            admin('add map %s %s tunhub_p%d' % (map_path(address), sni, slot))
-            if actual_map(address).get(sni) != 'tunhub_p%d' % slot:
+            if src is None:
+                admin('add map %s %s tunhub_p%d' % (map_path(address), sni, slot))
+            else:
+                # The source first: the rule matches only with both.
+                for kind, value in (('src', src), ('sni', sni)):
+                    path = acl_path(address, slot, kind)
+                    admin('clear acl %s' % path)
+                    admin('add acl %s %s' % (path, value))
+            if not _live(entry):
                 raise FrontError('front_service_failed')
         except FrontError:
             try:
@@ -947,22 +1022,39 @@ def runtime_add(address, sni, port, ttl=RUNTIME_TTL, now=None):
         return slot
 
 
+def _live(entry):
+    """The running HAProxy routes ``entry`` (its map entry or both ACLs)."""
+    slot = entry['slot']
+    if not entry.get('src'):
+        return actual_map(entry['address']).get(entry['sni']) == 'tunhub_p%d' % slot
+    return (actual_acl(acl_path(entry['address'], slot, 'src')) == {entry['src']}
+            and actual_acl(acl_path(entry['address'], slot, 'sni')) == {entry['sni']})
+
+
 def _drop(entry):
     try:
-        admin('del map %s %s' % (map_path(entry['address']), entry['sni']))
+        if entry.get('src'):
+            # The SNI first: a rule left with a source alone matches nothing.
+            for kind in ('sni', 'src'):
+                admin('clear acl %s' % acl_path(entry['address'], entry['slot'], kind))
+        else:
+            admin('del map %s %s' % (map_path(entry['address']), entry['sni']))
         admin('disable server tunhub_p%d/s' % entry['slot'])
     except FrontError:
         if unit_active():
             raise
 
 
-def runtime_remove(address, sni):
+def runtime_remove(address, sni, port=None):
+    """Drop the route of ``sni`` on ``address`` (only the one to ``port``
+    when given); False when there is none."""
     address = _address(address)
     with lock():
         state = load()
         if state is None:
             return False
-        entry = next((e for e in state['runtime'] if (e['address'], e['sni']) == (address, sni.lower())), None)
+        entry = next((e for e in state['runtime'] if (e['address'], e['sni']) == (address, sni.lower())
+                      and port in (None, e['port'])), None)
         if entry is None:
             return False
         _drop(entry)
@@ -1080,7 +1172,7 @@ def restore(old):
     _directory(MAPS)
     for name, text in old['maps'].items():
         _write(MAPS / name, text.encode())
-    for path in MAPS.glob('*.map'):
+    for path in pattern_files():
         if path.name not in old['maps']:
             path.unlink()
     for path, text in ((STUB, old['stub']), (CONFIG, old['config'])):

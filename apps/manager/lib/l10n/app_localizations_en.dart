@@ -3942,6 +3942,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Check interrupted. The server will remove temporary access automatically.';
 
   @override
+  String get connectionDeviceUnknown =>
+      'The server could not tell this device\'s address. This SNI belongs to a working resource on the shared port, so it is checked only from a known address, without touching its other clients.';
+
+  @override
   String get connectionChanged =>
       'Connection settings changed during the check. Run it again.';
 

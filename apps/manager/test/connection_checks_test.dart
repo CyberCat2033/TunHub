@@ -1619,6 +1619,20 @@ void main() {
       ),
       'Время ожидания ответа сервера истекло. Проверьте доступность порта и сервера.',
     );
+    // Runner v117: a working SNI on the shared port without the device's
+    // address is refused, not taken from every client.
+    expect(
+      connectionCheckMessage(
+        l,
+        ConnectionCheck(
+          status: ConnectionCheckStatus.notTested,
+          code: 'probe_device_unknown',
+          at: now,
+        ),
+      ),
+      l.connectionDeviceUnknown,
+    );
+    expect(l.connectionDeviceUnknown, startsWith('Сервер не определил адрес'));
   });
 
   testWidgets('ConnectionCheckView disables button when another check is busy', (

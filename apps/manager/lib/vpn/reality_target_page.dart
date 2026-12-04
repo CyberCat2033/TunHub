@@ -1192,7 +1192,11 @@ class _RealityTargetPageState extends State<RealityTargetPage> {
         RealityConnectOutcome.unknown => (
           AppOperationTone.neutral,
           l.realityConnectUnknown,
-          l.realityConnectUnknownHelp,
+          // Runner v117: the SNI of a resource on the shared port is checked
+          // only from the device's known address.
+          candidate.fromMihomo?.code == 'probe_device_unknown'
+              ? l.connectionDeviceUnknown
+              : l.realityConnectUnknownHelp,
         ),
         RealityConnectOutcome.cancelled => (
           AppOperationTone.neutral,

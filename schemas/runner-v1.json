@@ -1145,6 +1145,7 @@
     "probe_busy",
     "probe_route",
     "probe_cleanup",
+    "probe_device_unknown",
     "xray_check_failed",
     "xray_check_coverage",
     "xray_check_changed",

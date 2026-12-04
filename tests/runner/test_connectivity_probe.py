@@ -421,6 +421,148 @@ class TargetProbeTests(unittest.TestCase):
         self.assertEqual(port % 2, 0)
 
 
+class FrontTargetProbeTests(unittest.TestCase):
+    """Stage 5: a check of 443 on a server whose TLS front holds the port."""
+    A = '203.0.113.5'
+    DEVICE = ('192.0.2.9', A)
+
+    def setUp(self):
+        import front
+        import test_front
+        TargetProbeTests.setUp(self)
+        self.front, self.system = front, test_front.System()
+        etc = Path(self.temp.name) / 'front'
+        for name, value in (('ROOT', etc), ('CONFIG', etc / 'haproxy.cfg'), ('MAPS', etc / 'maps'), ('STUB', etc / 'stub.http'),
+                            ('STATE', etc / 'front.json'), ('LOCK', etc / 'front.lock'), ('UNIT', etc / 'unit'),
+                            ('systemctl', self.system.systemctl), ('admin', self.system.admin)):
+            self.patches.append(patch.object(front, name, value)); self.patches[-1].start()
+        for name, value in (('ssh_peer', lambda: self.peer), ('swap_source', None), ('port_available', None)):
+            # Neither the working inbound nor 443 itself is ever looked at.
+            self.patches.append(patch.object(probe, name, value or self.fail)); self.patches[-1].start()
+        self.peer = self.DEVICE
+        etc.mkdir()
+        state = dict(version=1, http=False, acmePort=0, busy=[], runtime=[], bound=dict(tls=[self.A], http=[]),
+                     groups=[dict(address=self.A, default=None,
+                                  routes=[dict(id='1' * 32, kind='reality', serverNames=['shop.example'], port=20001)])])
+        front.save(state)
+        front.write_files(front.render(state))
+        self.system.active = True
+        self.system.load()
+        self.map = str(front.map_path(self.A))
+
+    def fail(self, *args, **kwargs):
+        raise AssertionError('not on a server with the front')
+
+    tearDown = TargetProbeTests.tearDown
+    request = TargetProbeTests.request
+
+    def runtime(self):
+        return self.front.load()['runtime']
+
+    def test_a_new_sni_takes_a_map_route_to_a_loopback_inbound(self):
+        result = self.store.request(self.request(port=443))
+        self.assertEqual(result['code'], 'ok', result)
+        row, = self.api.rows
+        self.assertEqual(row['listen'], '127.0.0.1')
+        self.assertTrue(probe.TARGET_PORTS[0] <= row['port'] < probe.TARGET_PORTS[1])
+        spec = result['connectionProbe']['observation']['spec']
+        self.assertEqual((spec['endpoint'], spec['port'], spec['externalPort']), (self.A, 443, 443))
+        self.assertEqual(self.system.maps[self.map], {'shop.example': 'tunhub_b20001', 'alpha.example': 'tunhub_p0'})
+        self.assertIn(('admin', 'set server tunhub_p0/s addr 127.0.0.1 port %d' % row['port']), self.system.calls)
+        entry, = self.runtime()
+        info = probe.load(self.store, 'e' * 32)
+        self.assertNotIn('src', entry)
+        self.assertAlmostEqual(info['expires'] - probe.time.time(), probe.SWAP_TTL, delta=5)
+        self.assertAlmostEqual(entry['expires'], info['expires'] + probe.FRONT_GRACE, delta=2)
+        self.assertTrue(probe.end(self.store, 'e' * 32)['closed'])
+        self.assertEqual(self.system.maps[self.map], {'shop.example': 'tunhub_b20001'})
+        self.assertEqual((self.runtime(), self.api.rows), ([], []))
+
+    def test_the_sni_of_a_working_route_is_limited_to_the_device(self):
+        result = self.store.request(self.request(port=443, sni='shop.example', target='shop.example:443'))
+        self.assertEqual(result['code'], 'ok', result)
+        self.assertEqual(self.system.maps[self.map], {'shop.example': 'tunhub_b20001'})
+        sni, src = (str(self.front.acl_path(self.A, 0, k)) for k in ('sni', 'src'))
+        self.assertEqual((self.system.acls[sni], self.system.acls[src]), ({'shop.example'}, {'192.0.2.9'}))
+        self.assertEqual(self.runtime()[0]['src'], '192.0.2.9')
+        self.assertTrue(probe.end(self.store, 'e' * 32)['closed'])
+        self.assertEqual((self.system.acls[sni], self.system.acls[src], self.runtime()), (set(), set(), []))
+
+    def test_without_the_device_address_the_working_sni_is_not_taken(self):
+        for key, peer in (('e' * 32, None), ('f' * 32, ('2001:db8::9', '2001:db8::1'))):
+            with self.subTest(peer=peer):
+                self.peer = peer
+                result = self.store.request(self.request(key, port=443, sni='shop.example', target='shop.example:443'))
+                self.assertEqual(result['code'], 'probe_device_unknown', result)
+                self.assertEqual((self.api.rows, self.runtime()), ([], []))
+                self.assertIsNone(probe.load(self.store, key))
+        # A new SNI needs no address of the device.
+        self.assertEqual(self.store.request(self.request(port=443))['code'], 'ok')
+        self.assertTrue(probe.end(self.store, 'e' * 32)['closed'])
+
+    def test_a_crash_after_the_route_repeats_and_cleans_up(self):
+        real = probe.front_add
+        def crash(info):
+            real(info)
+            raise OSError('lost after the route')
+        with patch.object(probe, 'front_add', crash):
+            self.assertEqual(self.store.request(self.request(port=443))['code'], 'probe_failed')
+        self.assertEqual(len(self.runtime()), 1)
+        result = self.store.request(self.request(port=443))
+        self.assertEqual(result['code'], 'ok', result)
+        self.assertEqual(len(self.runtime()), 1)
+        self.assertEqual(len(self.api.rows), 1)
+        self.assertTrue(probe.end(self.store, 'e' * 32)['closed'])
+        self.assertEqual((self.runtime(), self.api.rows), ([], []))
+        # A crash, then only the end: the route goes with the inbound.
+        with patch.object(probe, 'front_add', crash):
+            self.store.request(self.request('f' * 32, port=443))
+        self.assertTrue(probe.end(self.store, 'f' * 32)['closed'])
+        self.assertEqual((self.runtime(), self.api.rows), ([], []))
+        self.assertEqual(self.system.maps[self.map], {'shop.example': 'tunhub_b20001'})
+
+    def test_an_expired_route_is_swept_and_a_full_front_is_busy(self):
+        for slot in range(self.front.SLOTS):
+            self.front.runtime_add(self.A, 'slot%d.example' % slot, 30000 + slot, ttl=1, now=0)
+        result = self.store.request(self.request(port=443))
+        self.assertEqual(result['code'], 'probe_busy', result)
+        self.assertTrue(probe.end(self.store, 'e' * 32)['closed'])
+        self.assertEqual(self.api.rows, [])
+        self.assertEqual(self.front.sweep(), self.front.SLOTS)
+        self.assertEqual(self.runtime(), [])
+
+    def test_other_ports_keep_the_old_path(self):
+        with patch.object(probe, 'port_available', return_value=True):
+            result = self.store.request(self.request(port=8443))
+        self.assertEqual(result['code'], 'ok', result)
+        row, = self.api.rows
+        self.assertEqual((row['port'], result['connectionProbe']['observation']['spec']['endpoint']), (8443, ''))
+        self.assertEqual(self.runtime(), [])
+        self.assertTrue(probe.end(self.store, 'e' * 32)['closed'])
+
+
+class SshPeerTests(unittest.TestCase):
+    def test_the_nearest_process_with_the_ssh_session_names_the_device(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            proc = Path(temp)
+            def process(pid, parent, environ):
+                (proc / str(pid)).mkdir()
+                (proc / str(pid) / 'environ').write_bytes(b'\0'.join(environ) + b'\0')
+                (proc / str(pid) / 'stat').write_text('%d (py thon) S %d 1 1' % (pid, parent))
+            process(30, 20, [b'PATH=/usr/bin'])  # sudo's child: no SSH variables
+            process(20, 10, [b'SSH_CONNECTION=192.0.2.9 50000 203.0.113.5 22'])
+            process(40, 1, [b'SSH_CONNECTION=::ffff:192.0.2.9 50000 2001:db8::1 22'])
+            process(50, 1, [b'SSH_CONNECTION=garbage'])
+            process(60, 1, [b'HOME=/root'])
+            with patch.object(probe, 'PROC', proc):
+                self.assertEqual(probe.ssh_peer(30), ('192.0.2.9', '203.0.113.5'))
+                self.assertEqual(probe.ssh_peer(40), ('192.0.2.9', '2001:db8::1'))
+                self.assertIsNone(probe.ssh_peer(50))
+                self.assertIsNone(probe.ssh_peer(60))
+                self.assertIsNone(probe.ssh_peer(99))
+
+
 class TargetReadyTests(unittest.TestCase):
     def test_readiness_is_a_bounded_handshake_with_the_sni(self):
         with patch('upgrade_probe.tls_ready', return_value=1.5) as ready:

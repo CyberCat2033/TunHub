@@ -34,6 +34,7 @@ class System:
         self.active = self.enabled = False
         self.bound = set()
         self.maps = {}
+        self.acls = {}
         self.foreign = []
         self.fail = {}  # command: how many more calls fail
         self.calls = []
@@ -50,6 +51,7 @@ class System:
                 host, port = value.rsplit(':', 1)
                 self.bound.add((host.strip('[]'), int(port)))
         self.maps = {str(p): dict(l.split() for l in p.read_text().splitlines()) for p in front.MAPS.glob('*.map')}
+        self.acls = {str(p): set(p.read_text().split()) for p in front.MAPS.glob('*.acl')}
 
     def systemctl(self, *args, check=True):
         self.calls.append(args)
@@ -77,7 +79,7 @@ class System:
         return True
 
     def stop(self):
-        self.active, self.bound, self.maps = False, set(), {}
+        self.active, self.bound, self.maps, self.acls = False, set(), {}, {}
 
     def listeners(self):
         return ([dict(address=a, port=p, program='front') for a, p in sorted(self.bound)]
@@ -99,6 +101,12 @@ class System:
             self.maps.setdefault(words[2], {})[words[3]] = words[4]
         elif words[:2] == ['del', 'map']:
             self.maps.get(words[2], {}).pop(words[3], None)
+        elif words[:2] == ['show', 'acl']:
+            return ''.join('0x1 %s\n' % v for v in sorted(self.acls.get(words[2], ()))) + '\n'
+        elif words[:2] == ['add', 'acl']:
+            self.acls[words[2]].add(words[3])  # Only a file the config loaded.
+        elif words[:2] == ['clear', 'acl']:
+            self.acls[words[2]].clear()
         return '\n'
 
     def check(self, path):
@@ -192,7 +200,10 @@ class ConfigTests(FrontTestCase):
         groups = front.desired(p, self.found, self.system.listeners())
         state = front.state_for(p, groups)
         files = front.render(state)
-        return groups, state, files[front.CONFIG].decode(), {k.name: v.decode() for k, v in files.items() if k.parent == front.MAPS}
+        acls = {k.name: v.decode() for k, v in files.items() if k.suffix == '.acl'}
+        self.assertEqual(len(acls), 2 * front.SLOTS * len(state['bound']['tls']))
+        self.assertEqual(set(acls.values()), {''})
+        return groups, state, files[front.CONFIG].decode(), {k.name: v.decode() for k, v in files.items() if k.suffix == '.map'}
 
     def test_groups_per_address_same_sni_on_two_addresses_ipv6_and_port_80(self):
         groups, state, config, maps = self.render(TWO_GROUPS)
@@ -207,9 +218,11 @@ class ConfigTests(FrontTestCase):
         # Old workers left by a reload (long-lived tunnels) end after 30 min.
         self.assertIn('\n    stats timeout 30s\n    hard-stop-after 30m\n\ndefaults\n', config)
         self.assertIn('frontend tls_%s\n    bind 203.0.113.5:443\n    tcp-request inspect-delay 5s\n'
-                      '    tcp-request content accept if { req.ssl_hello_type 1 }\n'
-                      '    use_backend %%[req.ssl_sni,lower,map(%s,tunhub_b20001)]\n'
-                      '    default_backend tunhub_b20001\n' % (ga, front.map_path(A)), config)
+                      '    tcp-request content accept if { req.ssl_hello_type 1 }\n' % ga
+                      + ''.join('    use_backend tunhub_p%d if { req.ssl_sni,lower -m str -f %s } { src -f %s }\n'
+                                % (n, front.acl_path(A, n, 'sni'), front.acl_path(A, n, 'src')) for n in range(front.SLOTS))
+                      + '    use_backend %%[req.ssl_sni,lower,map(%s,tunhub_b20001)]\n'
+                        '    default_backend tunhub_b20001\n' % front.map_path(A), config)
         # An address without resources: variant (a), closed after the ClientHello.
         self.assertIn('    bind [2001:db8::10]:443\n', config)
         self.assertIn('map(%s,tunhub_close)]\n    default_backend tunhub_close\n' % front.map_path(C), config)
@@ -441,6 +454,65 @@ class JobTests(FrontTestCase):
         self.assertFalse(front.runtime_remove(B, 'probe.example'))
         front.runtime_add(B, 'probe.example', 31000)
         self.assertTrue(front.runtime_remove(B, 'PROBE.example'))
+        self.assertEqual(self.state()['runtime'], [])
+
+    def test_a_route_limited_to_one_source_takes_a_working_sni_without_a_reload(self):
+        self.apply('a', TWO_GROUPS)
+        maps = {k: dict(v) for k, v in self.system.maps.items()}
+        self.system.calls.clear()
+        # shop.example is R2's own name on B: only the device takes the route.
+        slot = front.runtime_add(B, 'Shop.Example', 31000, ttl=60, now=1000, src='192.0.2.9')
+        self.assertEqual(slot, 0)
+        self.assertFalse(any(c[0] in ('reload', 'restart') for c in self.system.calls))
+        self.assertEqual(self.system.maps, maps)
+        sni, src = (str(front.acl_path(B, 0, k)) for k in ('sni', 'src'))
+        self.assertEqual((self.system.acls[sni], self.system.acls[src]), ({'shop.example'}, {'192.0.2.9'}))
+        # The source goes in before the name: the rule never matches half set.
+        adds = [c[1] for c in self.system.calls if c[0] == 'admin' and c[1].startswith('add acl')]
+        self.assertEqual(adds, ['add acl %s 192.0.2.9' % src, 'add acl %s shop.example' % sni])
+        entry, = self.state()['runtime']
+        self.assertEqual(entry['src'], '192.0.2.9')
+        self.assertFalse(self.state()['drift'])
+        # A repeat after a lost answer finds the live route; a second probe of
+        # the same name (any source) is refused; so is a map route of it.
+        self.system.calls.clear()
+        self.assertEqual(front.runtime_add(B, 'shop.example', 31000, ttl=60, src='192.0.2.9'), 0)
+        self.assertFalse(any(c[1].startswith('add ') for c in self.system.calls if c[0] == 'admin'))
+        for src_address in ('192.0.2.10', None):
+            with self.assertRaises(front.FrontError) as caught:
+                front.runtime_add(B, 'shop.example', 31001, src=src_address)
+            self.assertEqual(caught.exception.code, 'front_sni_conflict')
+        # A reapply renders the live route into the slot's pattern files.
+        observed = self.state()['observedHash']
+        with patch.object(front.time, 'time', lambda: 1010):
+            self.apply('b', dict(TWO_GROUPS, observedHash=observed))
+        self.assertEqual(Path(sni).read_text(), 'shop.example\n')
+        self.assertEqual(Path(src).read_text(), '192.0.2.9\n')
+        self.assertEqual(self.system.acls[src], {'192.0.2.9'})
+        # A stale pattern is drift; the route of another port is not removed.
+        self.system.acls[str(front.acl_path(A, 1, 'src'))].add('192.0.2.77')
+        self.assertTrue(self.state()['drift'])
+        self.system.acls[str(front.acl_path(A, 1, 'src'))].clear()
+        self.assertFalse(front.runtime_remove(B, 'shop.example', port=31001))
+        self.assertEqual(front.sweep(now=1060), 1)
+        self.assertEqual((self.system.acls[sni], self.system.acls[src]), (set(), set()))
+        self.assertIn(('admin', 'disable server tunhub_p0/s'), self.system.calls)
+        self.assertEqual(self.state()['runtime'], [])
+        self.assertFalse(self.state()['drift'])
+        # IPv6: the device's address in its normal form.
+        front.runtime_add(C, 'tt.example', 31002, src='2001:DB8:0:0::99')
+        self.assertEqual(self.system.acls[str(front.acl_path(C, 0, 'src'))], {'2001:db8::99'})
+        self.assertTrue(front.runtime_remove(C, 'tt.example', port=31002))
+        with self.assertRaises(front.FrontError):
+            front.runtime_add(B, 'shop.example', 31000, src='not-an-address')
+
+    def test_the_daemon_sweeps_expired_routes_only_where_a_front_exists(self):
+        import runner
+        runner.sweep_front()
+        self.assertFalse(front.LOCK.exists())
+        self.apply('a', TWO_GROUPS)
+        front.runtime_add(B, 'probe.example', 31000, ttl=1, now=0)
+        runner.sweep_front()
         self.assertEqual(self.state()['runtime'], [])
 
     def test_state_before_any_front_reports_foreign_listeners(self):

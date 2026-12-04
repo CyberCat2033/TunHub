@@ -133,6 +133,7 @@ WORK_KINDS = tuple(kind for _, kind in WORK_PREFIXES)
 WORK_EXPIRED = 'expired'
 RESUME_SECONDS = 7 * 86400  # A failed install keeps its downloads for a resume this long.
 SWEEP_INTERVAL = 900
+FRONT_SWEEP_INTERVAL = 30
 # Jobs that run apt-get themselves (tt_certificate installs certbot,
 # front_apply haproxy).
 GUARD_APT_KINDS = ('apt_update', 'apt_upgrade', 'tt_certificate', 'front_apply')
@@ -1523,6 +1524,17 @@ def prune_runner_versions(base=RUNNER_BASE, current=None, references=None):
         os.close(lock)
 
 
+def sweep_front():
+    """Expired temporary routes of the TLS front (a probe whose own cleanup
+    never ran); nothing on a server without the front."""
+    try:
+        import front
+        if front.STATE.exists():
+            front.sweep()
+    except Exception as error:
+        sys.stderr.write(f'[runner] front sweep skipped: {type(error).__name__}\n')
+
+
 def sweep_disk(store):
     """Files that finished jobs no longer need, at start and then periodically:
     a long-running worker otherwise kept every failed download until a restart."""
@@ -1613,11 +1625,14 @@ def daemon(directory=STATE):
             except Exception as error:
                 ssh_guard = None
                 sys.stderr.write(f'[runner] ssh guard unavailable: {type(error).__name__}\n')
-            next_sample = next_sweep = 0
+            next_sample = next_sweep = next_front = 0
             while not stopping:
                 if time.monotonic() >= next_sweep:
                     sweep_disk(store)
                     next_sweep = time.monotonic() + SWEEP_INTERVAL
+                if time.monotonic() >= next_front:
+                    sweep_front()
+                    next_front = time.monotonic() + FRONT_SWEEP_INTERVAL
                 if time.monotonic() >= next_sample:
                     traffic.safe_migrate(store)
                     traffic.safe_sample(store)

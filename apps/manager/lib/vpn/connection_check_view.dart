@@ -29,6 +29,7 @@ String connectionCheckMessage(AppLocalizations l, ConnectionCheck check) {
     'unsupported_route' => l.connectionRouteUnsupported,
     'diagnostic_access' || 'server_unavailable' => l.connectionAccessRequired,
     'cleanup_pending' => l.connectionCleanupPending,
+    'probe_device_unknown' => l.connectionDeviceUnknown,
     'changed' => l.connectionChanged,
     'runtime_unavailable' || 'core_failure' => l.connectionCoreUnavailable,
     'input_limit' ||
