@@ -99,6 +99,41 @@ typedef TlsFrontBackend = ({
   bool listening,
 });
 
+/// What removing the front does (runner `front_state.removal`): each
+/// resource behind it goes back to its own IP:443 ([returns]). Possible
+/// only when every IP has at most one resource ([crowded] lists those with
+/// more; a resource on `0.0.0.0`/`::` counts on every IP), every IP of a
+/// resource is still on the server ([missing]) and no other service holds
+/// 443 where a resource on `0.0.0.0`/`::` binds again ([busy]).
+final class TlsFrontRemoval {
+  const TlsFrontRemoval({
+    this.returns = const [],
+    this.crowded = const [],
+    this.missing = const [],
+    this.busy = const [],
+  });
+
+  factory TlsFrontRemoval.fromJson(Map value) => TlsFrontRemoval(
+    returns: [
+      for (final r in value['returns'] as List? ?? const [])
+        if (r is Map)
+          (
+            id: r['id'] as String,
+            kind: r['kind'] as String,
+            address: r['address'] as String,
+          ),
+    ],
+    crowded: [for (final a in value['crowded'] as List? ?? const []) '$a'],
+    missing: [for (final a in value['missing'] as List? ?? const []) '$a'],
+    busy: [for (final a in value['busy'] as List? ?? const []) '$a'],
+  );
+
+  final List<({String id, String kind, String address})> returns;
+  final List<String> crowded, missing, busy;
+
+  bool get possible => crowded.isEmpty && missing.isEmpty && busy.isEmpty;
+}
+
 /// The runner's `front_state`.
 final class TlsFrontState {
   const TlsFrontState({
@@ -112,6 +147,9 @@ final class TlsFrontState {
     this.groups = const [],
     this.backends = const [],
     this.drift = false,
+    this.issues = const [],
+    this.pending = const [],
+    this.removal = const TlsFrontRemoval(),
     this.foreign = const [],
   });
 
@@ -139,6 +177,11 @@ final class TlsFrontState {
           ),
     ],
     drift: value['drift'] == true,
+    issues: [for (final i in value['issues'] as List? ?? const []) '$i'],
+    pending: [for (final a in value['pending'] as List? ?? const []) '$a'],
+    removal: value['removal'] is Map
+        ? TlsFrontRemoval.fromJson(value['removal'] as Map)
+        : const TlsFrontRemoval(),
     foreign: [
       for (final e in value['foreign'] as List? ?? const [])
         if (e is Map)
@@ -169,12 +212,28 @@ final class TlsFrontState {
   /// The front's files, service or maps differ from what it was told.
   final bool drift;
 
+  /// Why, as the runner reads it: `package` (HAProxy was removed),
+  /// `inactive` (the service stopped), `listener`, `map`, `api` (what runs
+  /// differs) and `config` (its files were edited by hand). Nothing is
+  /// corrected until the next apply.
+  final List<String> issues;
+
+  /// Public IPs that appeared after the last apply: the front takes them at
+  /// its next apply.
+  final List<String> pending;
+
+  /// What removing the front does, or why it cannot.
+  final TlsFrontRemoval removal;
+
   /// Listeners on 80 and 443 that are not the front.
   final List<({String address, int port, String program})> foreign;
 
-  /// Whether any resource is behind the front: then it cannot be removed
-  /// without moving them back first.
+  /// Whether any resource is behind the front.
   bool get hasRoutes => backends.isNotEmpty;
+
+  /// Whether the front can be removed now; its resources (if any) go back
+  /// to their own IP:443 in the same job.
+  bool get canRemove => enabled && removal.possible;
 
   /// The group of [address], or null.
   TlsFrontGroup? group(String address) {
@@ -209,7 +268,7 @@ final class TlsFrontState {
     'groups': const <Object?>[],
   };
 
-  /// The `front_apply` payload that removes the front: only without routes.
+  /// The `front_apply` payload that removes the front ([canRemove]).
   Map<String, Object?> disablePayload() => {
     'enabled': false,
     'observedHash': observedHash,

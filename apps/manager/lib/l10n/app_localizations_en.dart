@@ -6825,8 +6825,43 @@ class AppLocalizationsEn extends AppLocalizations {
       'HAProxy stops and frees ports 443 and 80. No resource works behind it now.';
 
   @override
-  String get frontDisableBlocked =>
-      'Resources still work behind the shared port. Move them to their own ports first.';
+  String get frontRemoveBody =>
+      'HAProxy stops and frees ports 443 and 80. The resources go back to their own IP:443 directly; client profiles do not change.';
+
+  @override
+  String get frontRemoveReturns => 'Back on their own port';
+
+  @override
+  String get frontRemoveQuic =>
+      'TrustTunnel QUIC does not come back by itself: turn it on in the resource form if you need it.';
+
+  @override
+  String frontRemoveCrowded(String addresses) {
+    return 'More than one resource works behind the shared port on $addresses. It can be removed when each IP has at most one: move the others to their own ports or delete them.';
+  }
+
+  @override
+  String frontRemoveMissing(String addresses) {
+    return 'IP $addresses is no longer on the server: its resource has nowhere to go back to. Change its IP in the resource form.';
+  }
+
+  @override
+  String frontRemoveBusy(String addresses) {
+    return 'Port 443 on $addresses is held by another service: the resource on every IP cannot go back to 0.0.0.0:443.';
+  }
+
+  @override
+  String get frontPackageMissing =>
+      'The HAProxy package was removed from the server: the shared port does not work. The next change of the shared port installs it again.';
+
+  @override
+  String get frontEdited =>
+      'The shared port files were edited on the server by hand. The app writes them again at the next change of the shared port.';
+
+  @override
+  String frontPending(String addresses) {
+    return 'New IP on the server: $addresses. The shared port takes 443 on it at the next change.';
+  }
 
   @override
   String get frontDrift =>

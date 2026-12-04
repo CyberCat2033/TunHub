@@ -113,6 +113,10 @@ def plan(protocol, found, others, taken, ids):
     state = load(protocol)
     current = front.backends(state)
     on443 = [e for e in found if not e['deleted'] and e['port'] == front.TLS_PORT]
+    # A resource whose form moves it from the 443 it holds to an address
+    # that holding does not cover arrives there as a newcomer.
+    on443 = [dict(e, listening=None) if e['listening'] is not None and not overlap(e['address'], e['listening'])
+             else e for e in on443]
     extra = []
     # The other protocol holds an address:443 a newcomer wants only when that
     # port is taken (without a front) or any newcomer goes behind the front.
@@ -362,3 +366,45 @@ def drop_routes(protocol, job_id, ports=(), ids=()):
                        default=None if g['default'] in gone else g['default']) for g in state['groups']]
         return dict(http=state['http'], acmePort=state['acmePort'], groups=[g for g in groups if g['routes']])
     return reconfigure(protocol, job_id, change) is not None
+
+
+# ------------------------------------------------------------------ removal of the front
+
+
+def _adapter(name):
+    return importlib.import_module(ADAPTERS[name])
+
+
+def returning(store, returns):
+    """The resources a removal of the front (front.removal) puts back on
+    their own address:443, as items of their protocol's adapter: id,
+    protocol, ``address`` (where it binds 443 again) and ``enabled``. A route
+    whose resource is gone returns nowhere."""
+    items = []
+    for route in returns:
+        item = _adapter('tt' if route['kind'] == 'tt' else 'vless').returning(store, route)
+        if item is not None:
+            items.append(item)
+    return items
+
+
+def capture(store, items):
+    """{resource id: what undo puts back} of every item, before an effect."""
+    result = {}
+    for name, group in by_protocol(items):
+        result.update(_adapter(name).capture(store, group))
+    return result
+
+
+def release(store, items):
+    """The items listen on their own address:443 again, confirmed by
+    reading them; a repeat finds them released."""
+    for name, group in by_protocol(items):
+        _adapter(name).release(store, group)
+
+
+def unrelease(store, items, before):
+    """The released items back behind the front as captured (they leave
+    their addresses before the front takes them again)."""
+    for name, group in by_protocol(items):
+        _adapter(name).unmove(store, group, before)

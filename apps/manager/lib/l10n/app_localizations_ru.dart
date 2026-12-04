@@ -6848,8 +6848,43 @@ class AppLocalizationsRu extends AppLocalizations {
       'HAProxy остановится и освободит порты 443 и 80. Сейчас за ним нет ресурсов.';
 
   @override
-  String get frontDisableBlocked =>
-      'За общим портом ещё работают ресурсы. Сначала переведите их на отдельные порты.';
+  String get frontRemoveBody =>
+      'HAProxy остановится и освободит порты 443 и 80. Ресурсы вернутся на свой IP:443 напрямую, профили клиентов не изменятся.';
+
+  @override
+  String get frontRemoveReturns => 'Вернутся на прямой порт';
+
+  @override
+  String get frontRemoveQuic =>
+      'QUIC у TrustTunnel сам не включится: если он нужен, включите его в форме ресурса.';
+
+  @override
+  String frontRemoveCrowded(String addresses) {
+    return 'На $addresses за общим портом больше одного ресурса. Снять его можно, когда на каждом IP остаётся не больше одного: переведите лишние на отдельные порты или удалите их.';
+  }
+
+  @override
+  String frontRemoveMissing(String addresses) {
+    return 'IP $addresses больше нет на сервере: ресурсу на нём некуда вернуться. Смените его IP в форме ресурса.';
+  }
+
+  @override
+  String frontRemoveBusy(String addresses) {
+    return 'Порт 443 на $addresses занят чужой службой: ресурс на всех IP не сможет вернуться на 0.0.0.0:443.';
+  }
+
+  @override
+  String get frontPackageMissing =>
+      'Пакет HAProxy удалён с сервера: общий порт не работает. Следующее изменение общего порта установит его снова.';
+
+  @override
+  String get frontEdited =>
+      'Файлы общего порта изменены на сервере вручную. Приложение перезапишет их при следующем изменении общего порта.';
+
+  @override
+  String frontPending(String addresses) {
+    return 'Новый IP на сервере: $addresses. Общий порт займёт на нём 443 при следующем изменении.';
+  }
 
   @override
   String get frontDrift =>

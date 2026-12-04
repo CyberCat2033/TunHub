@@ -176,7 +176,8 @@ def capture(store, items):
 
 
 def _rebind(store, rid, raw, record):
-    """Write the settings file and the record, restart, confirm."""
+    """Write the settings file and the record, restart (a disabled endpoint
+    stays stopped), confirm."""
     from tt_common import mkdir
     path = tt.paths(rid)[0]
     mkdir(path.parent)
@@ -187,30 +188,60 @@ def _rebind(store, rid, raw, record):
     unit = tt.unit_for(rid)
     host, port, _ = tt.listens(record)
     certificates.move_listener(unit, host, port)
-    tt.run(['/usr/bin/systemctl', 'restart', unit], timeout=60)
+    if record['spec']['enabled'] and not record['spec'].get('deleted'):
+        tt.run(['/usr/bin/systemctl', 'restart', unit], timeout=60)
     if not tt.confirmed(record):
         raise TtError('tt_failed')
 
 
+def _relisten(store, rid, placed):
+    """The endpoint to 127.0.0.1:``placed`` behind the front, or with None
+    back to its spec's address:port. Either way without QUIC (it does not
+    come back by itself) and with only the listener changed: the rest of
+    the file, the common exit (client_egress) included, stays as the TT
+    writers keep it."""
+    saved = tt.owned(store)[rid]
+    if saved.get('placed') == placed and tt.confirmed(saved):
+        return  # A repeat: already there.
+    vpn = toml_loads(read_file(tt.paths(rid)[0]).decode())
+    host, port, _ = tt.bound(saved['spec'], placed)
+    vpn['listen_address'] = address(host, port)
+    vpn.get('listen_protocols', {}).pop('quic', None)
+    from client_egress import effective_forward
+    effective_forward(vpn)
+    raw = toml_bytes(vpn)
+    hashes = list(saved['hashes'])
+    hashes[0] = hashlib.sha256(raw).hexdigest()
+    record = {k: v for k, v in saved.items() if k != 'placed'}
+    if placed:
+        record['placed'] = placed
+    _rebind(store, rid, raw, dict(record, hashes=hashes))
+
+
 def move(store, items):
     """Endpoints of a VLESS job's plan to 127.0.0.1:<internal port> without
-    QUIC. Only the listener changes: the rest of the file, the common exit
-    (client_egress) included, stays as the TT writers keep it."""
+    QUIC."""
     with lock():
         for item in items:
-            saved = tt.owned(store)[item['id']]
-            if saved.get('placed') == item['port'] and tt.confirmed(saved):
-                continue  # A repeat: already moved.
-            vpn = toml_loads(read_file(tt.paths(item['id'])[0]).decode())
-            host, port, _ = tt.bound(saved['spec'], item['port'])
-            vpn['listen_address'] = address(host, port)
-            vpn.get('listen_protocols', {}).pop('quic', None)
-            from client_egress import effective_forward
-            effective_forward(vpn)
-            raw = toml_bytes(vpn)
-            hashes = list(saved['hashes'])
-            hashes[0] = hashlib.sha256(raw).hexdigest()
-            _rebind(store, item['id'], raw, dict(saved, placed=item['port'], hashes=hashes))
+            _relisten(store, item['id'], item['port'])
+
+
+def returning(store, route):
+    """The item of a removal of the front for one route."""
+    saved = tt.owned(store).get(route['id'])
+    if saved is None or saved['spec'].get('deleted') or saved.get('adopted'):
+        return None
+    spec = saved['spec']
+    return dict(id=route['id'], protocol='tt', address=address_of(spec['listen']), enabled=bool(spec['enabled']))
+
+
+def release(store, items):
+    """Endpoints of a removal of the front back to their own address:443
+    over TCP; QUIC stays off (the spec of an endpoint behind the front says
+    quic=false)."""
+    with lock():
+        for item in items:
+            _relisten(store, item['id'], None)
 
 
 def unmove(store, items, before):

@@ -11702,11 +11702,59 @@ abstract class AppLocalizations {
   /// **'HAProxy stops and frees ports 443 and 80. No resource works behind it now.'**
   String get frontDisableHelp;
 
-  /// No description provided for @frontDisableBlocked.
+  /// No description provided for @frontRemoveBody.
   ///
   /// In en, this message translates to:
-  /// **'Resources still work behind the shared port. Move them to their own ports first.'**
-  String get frontDisableBlocked;
+  /// **'HAProxy stops and frees ports 443 and 80. The resources go back to their own IP:443 directly; client profiles do not change.'**
+  String get frontRemoveBody;
+
+  /// No description provided for @frontRemoveReturns.
+  ///
+  /// In en, this message translates to:
+  /// **'Back on their own port'**
+  String get frontRemoveReturns;
+
+  /// No description provided for @frontRemoveQuic.
+  ///
+  /// In en, this message translates to:
+  /// **'TrustTunnel QUIC does not come back by itself: turn it on in the resource form if you need it.'**
+  String get frontRemoveQuic;
+
+  /// No description provided for @frontRemoveCrowded.
+  ///
+  /// In en, this message translates to:
+  /// **'More than one resource works behind the shared port on {addresses}. It can be removed when each IP has at most one: move the others to their own ports or delete them.'**
+  String frontRemoveCrowded(String addresses);
+
+  /// No description provided for @frontRemoveMissing.
+  ///
+  /// In en, this message translates to:
+  /// **'IP {addresses} is no longer on the server: its resource has nowhere to go back to. Change its IP in the resource form.'**
+  String frontRemoveMissing(String addresses);
+
+  /// No description provided for @frontRemoveBusy.
+  ///
+  /// In en, this message translates to:
+  /// **'Port 443 on {addresses} is held by another service: the resource on every IP cannot go back to 0.0.0.0:443.'**
+  String frontRemoveBusy(String addresses);
+
+  /// No description provided for @frontPackageMissing.
+  ///
+  /// In en, this message translates to:
+  /// **'The HAProxy package was removed from the server: the shared port does not work. The next change of the shared port installs it again.'**
+  String get frontPackageMissing;
+
+  /// No description provided for @frontEdited.
+  ///
+  /// In en, this message translates to:
+  /// **'The shared port files were edited on the server by hand. The app writes them again at the next change of the shared port.'**
+  String get frontEdited;
+
+  /// No description provided for @frontPending.
+  ///
+  /// In en, this message translates to:
+  /// **'New IP on the server: {addresses}. The shared port takes 443 on it at the next change.'**
+  String frontPending(String addresses);
 
   /// No description provided for @frontDrift.
   ///

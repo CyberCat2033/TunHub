@@ -121,6 +121,38 @@ void main() {
       expect(front.foreign.single.program, 'nginx');
     });
 
+    test('reads the removal, the issues and new addresses', () {
+      // An older runner names none: removal is possible without routes.
+      expect(front.issues, isEmpty);
+      expect(front.pending, isEmpty);
+      expect(front.canRemove, isTrue);
+      final state = TlsFrontState.fromJson({
+        ..._state(),
+        'issues': ['package', 'inactive'],
+        'pending': ['198.51.100.20'],
+        'removal': {
+          'returns': [
+            {'id': _vless, 'kind': 'reality', 'address': '203.0.113.10'},
+          ],
+          'crowded': ['203.0.113.10'],
+          'missing': <Object?>[],
+          'busy': <Object?>[],
+        },
+      });
+      expect(state.issues, ['package', 'inactive']);
+      expect(state.pending, ['198.51.100.20']);
+      expect(state.removal.returns.single.address, '203.0.113.10');
+      expect(state.removal.possible, isFalse);
+      expect(state.canRemove, isFalse);
+      expect(
+        TlsFrontState.fromJson({
+          ..._state(),
+          'removal': {'returns': <Object?>[]},
+        }).canRemove,
+        isTrue,
+      );
+    });
+
     test('carries a new resource where it serves 443', () {
       expect(front.carries('203.0.113.10'), isTrue);
       expect(front.carries('203.0.113.30'), isFalse);

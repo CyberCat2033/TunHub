@@ -3126,11 +3126,11 @@ FRONT_W, FRONT_V1, FRONT_V2, FRONT_V3, FRONT_V4 = ('7' * 31 + '1', '7' * 31 + '2
                                                    '7' * 31 + '4', '7' * 31 + '5')
 
 
-def _ssh_tunnel(address, local=None):
-    """Host 127.0.0.1:<local> -> guest address:443 (the front or Xray there)."""
+def _ssh_tunnel(address, local=None, port=443):
+    """Host 127.0.0.1:<local> -> guest address:port (the front or Xray there)."""
     local = local or lib._free_port()
     proc = subprocess.Popen(lib.ssh_command()[:-1] + ['-N', '-o', 'ExitOnForwardFailure=yes', '-L',
-                            '127.0.0.1:%d:%s:443' % (local, address), lib.ssh_command()[-1]],
+                            '127.0.0.1:%d:%s:%d' % (local, address, port), lib.ssh_command()[-1]],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(50):
         try:
@@ -3241,7 +3241,7 @@ def tls_front_vless(ctx, vm, mutation=None):
                                  payload=json.dumps(dict(payload, front=False))))
             shown = asked.get('vlessPlan', {}).get('front', {})
             ctx.check(shown.get('required') and shown.get('create') and shown.get('install')
-                      and shown.get('moves') == [dict(id=FRONT_W, address='0.0.0.0')], 'plan_asks_to_move_wildcard')
+                      and shown.get('moves') == [dict(id=FRONT_W, protocol='vless', address='0.0.0.0')], 'plan_asks_to_move_wildcard')
             submit([w, v1], 'merged', front=True)
             ctx.check(active('tunhub-front'), 'front_started')
             rows = {rid: _front_row(version, rid) for rid in (FRONT_W, FRONT_V1)}
@@ -3663,6 +3663,218 @@ def tls_front_probe(ctx, vm, mutation=None):
             bridge.wait(10)
 
 
+FRONT_R = '6' * 31 + '1'  # An internal VLESS inbound: the relay.
+
+
+def _exit_label(ctx, workspace, rid, label):
+    """Which host echo answers 1.1.1.1:8080/tcp and :8053/udp through
+    resource ``rid`` (Mihomo on the host, profile of the production
+    compiler): 'exit' through the client egress, 'direct' out of the guest
+    (test_relay_inbound_vm's DNAT and echoes)."""
+    import struct
+    import test_relay_inbound_vm as relay_vm
+    mihomo, ca = lib.fixture('mihomo'), lib.BASE / 'protocols-tls/ca.crt'
+    work = ctx.run_dir / ('mihomo-' + ctx.name) / label
+    port, config = lib.compile_mihomo_config(workspace, USERS[0]['id'], rid, ca, work)
+    seen = dict(tcp=None, udp=None)
+    with (work / 'mihomo.log').open('wb') as log:
+        proc = subprocess.Popen([str(mihomo), '-d', str(work), '-f', str(config)], stdout=log, stderr=log,
+                                env={**os.environ, 'SSL_CERT_FILE': str(ca)})
+        try:
+            for _ in range(50):
+                try:
+                    with socket.create_connection(('127.0.0.1', port), timeout=.2):
+                        break
+                except OSError:
+                    time.sleep(.1)
+            for _ in range(3):
+                if seen['tcp'] is None:
+                    try:
+                        sock, _ = lib._socks5(port, 1, relay_vm.PROBE_IP, relay_vm.PROBE_TCP, timeout=8)
+                        with sock:
+                            sock.sendall(b'probe')
+                            data = sock.recv(64).decode()
+                        seen['tcp'] = data[4:] if data.startswith('src=') else None
+                    except (OSError, RuntimeError, UnicodeError):
+                        pass
+                if seen['udp'] is None:
+                    try:
+                        control, (_, bound) = lib._socks5(port, 3, '0.0.0.0', 0, timeout=8)
+                        with control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                            udp.settimeout(8)
+                            udp.sendto(b'\x00\x00\x00\x01' + socket.inet_aton(relay_vm.PROBE_IP)
+                                       + struct.pack('!H', relay_vm.PROBE_UDP) + b'probe', ('127.0.0.1', bound))
+                            data = udp.recvfrom(4096)[0][10:].decode()
+                        seen['udp'] = data[4:] if data.startswith('src=') else None
+                    except (OSError, RuntimeError, UnicodeError):
+                        pass
+                if None not in seen.values():
+                    break
+                time.sleep(2)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    print('    %s: tcp=%s udp=%s' % (label, seen['tcp'], seen['udp']), flush=True)
+    return seen
+
+
+def tls_front_remove(ctx, vm, mutation=None):
+    """Stage 6 of the shared TLS front: removing it, with the client egress
+    on (owner's requirement: client traffic leaves through the exit node,
+    only the relay leaves directly; moving behind the front and back changes
+    neither). TT on A:443 and VLESS V1 on A:8443 serve directly; V1 to A:443
+    merges both behind a new front. Two resources in group A keep the front
+    (front_in_use); V1 moves to B:443 (its form's IP) and stays behind it.
+    The removal job then puts TT back on A:443 (TCP only, QUIC stays off)
+    and V1 on B:443, stops and removes the front; Mihomo reaches both
+    directly, through the exit, and TT's own next job changes nothing. V1
+    back on A:443 merges again, and removing TrustTunnel as a protocol drops
+    its route while the front keeps serving V1."""
+    import test_relay_inbound_vm as relay_vm
+    disk = _ensure_protocols_disk(ctx, vm)
+    meta = _load_meta()
+    vm.start(lib.new_overlay('tls-front-remove', disk))
+    bridge, tunnels = None, []
+    fx = relay_vm.Fixture(ctx.bundle)
+    exit_, direct = dict(tcp=relay_vm.VIA_EXIT, udp=relay_vm.VIA_EXIT), dict(tcp=relay_vm.DIRECT, udp=relay_vm.DIRECT)
+    try:
+        bridge = _guest_proxy(ctx)
+        remote('for f in /etc/apt/sources.disabled/*.sources; do [ -e "$f" ] && mv "$f" /etc/apt/sources.list.d/; done; '
+               '[ -e /etc/apt/sources.disabled/sources.list ] && mv /etc/apt/sources.disabled/sources.list /etc/apt/; true')
+        device = remote("ip -o -4 route show default | awk '{print $5; exit}'").stdout.decode().strip()
+        for address in (FRONT_A, FRONT_B):
+            remote('ip addr add %s/32 dev %s' % (address, device))
+        remote("grep -q ' vless.test$' /etc/hosts || echo '10.0.2.2 vless.test' >> /etc/hosts")
+        # Only the guest's direct path reaches the 'direct' echo at the probe address.
+        for proto, port, echo in (('tcp', relay_vm.PROBE_TCP, relay_vm.ECHO_TCP),
+                                  ('udp', relay_vm.PROBE_UDP, relay_vm.ECHO_UDP)):
+            remote('iptables -t nat -A OUTPUT -d %s -p %s --dport %d -j DNAT --to-destination 10.0.2.2:%d'
+                   % (relay_vm.PROBE_IP, proto, port, echo))
+        ports = {}
+        for key, address, port in (('a8443', FRONT_A, 8443), ('a', FRONT_A, 443), ('b', FRONT_B, 443)):
+            proc, ports[key] = _ssh_tunnel(address, port=port)
+            tunnels.append(proc)
+        raw = next(s for s in meta['vless_specs'] if s['id'] == VLESS_RAW_ID)
+        relay = dict(raw, id=FRONT_R, name='Relay', port=2446, externalPort=2446, internal=True)
+
+        def v1_at(address, port, tunnel):
+            return dict(raw, id=FRONT_V1, name='Front VLESS', listen=address, port=port, endpoint='127.0.0.1',
+                        externalPort=ports[tunnel], sni='vless.test')
+        endpoint = dict(_tt_spec(), listen=FRONT_A, port=443, endpoint='127.0.0.1', externalPort=ports['a'], quic=False)
+        tt_payload = dict(_tt_payload(USERS), resources=[endpoint])
+
+        def vless_apply(v1, label):
+            payload = dict(version=1, workspaceId=WORKSPACE, panelId=PANEL_ID, users=VLESS_USERS, front=True,
+                           resources=meta['vless_specs'] + [relay, v1])
+            plan = ctx.rpc(dict(version=1, action='vless_plan', id=PANEL_ID, payload=json.dumps(payload)))
+            if plan.get('code') != 'ok':
+                print('vless_plan:', plan.get('code'), flush=True)
+            ctx.check(plan.get('code') == 'ok', label + '_planned')
+            job = ctx.rpc.run_job(dict(version=1, action='submit', id=secrets.token_hex(16), kind='vless_apply',
+                                       count=len(payload['resources']) + 2, interval=1, payload=json.dumps(payload),
+                                       fingerprint=plan.get('vlessPlan', {}).get('fingerprint')), timeout=900)
+            if job['status'] != 'succeeded':
+                print('vless_apply:', job['status'], lib.codes(job)[-3:], flush=True)
+            ctx.check(job['status'] == 'succeeded', label)
+
+        def paths(v1, stage):
+            _, vless_obs, tt_obs, awg_obs = _fetch_live_workspace(ctx, meta)
+            ws = _compiler_workspace(meta['vless_specs'] + [v1], vless_obs, endpoint, tt_obs, meta['awg_spec'], awg_obs)
+            ctx.check(_exit_label(ctx, ws, FRONT_V1, 'v1-' + stage) == exit_, 'vless_via_exit_' + stage)
+            ctx.check(_exit_label(ctx, ws, TT_RES_ID, 'tt-' + stage) == exit_, 'tt_via_exit_' + stage)
+            ctx.check(fx.exit_of(relay_uri) == direct, 'relay_direct_' + stage)
+            ctx.check(ctx.rpc(dict(version=1, action='egress_check', id=PANEL_ID)).get('code') == 'ok',
+                      'egress_check_' + stage)
+
+        def listeners(kind, port=443):
+            out = remote("ss -Hl%sn 'sport = :%d' | awk '{print $4}'" % (kind, port), check=False).stdout.decode()
+            return sorted(set(out.split()))
+
+        with lib.EchoFixtures(lib.BASE / 'protocols-tls'), relay_vm.LabelEcho(relay_vm.DIRECT, relay_vm.ECHO_TCP, relay_vm.ECHO_UDP), \
+                relay_vm.LabelEcho(relay_vm.VIA_EXIT, relay_vm.EXIT_TCP, relay_vm.EXIT_UDP), \
+                relay_vm.ExitNode(ctx.run_dir) as exit_node:
+            _tt_apply(ctx, tt_payload, 'tt_direct')
+            v1 = v1_at(FRONT_A, 8443, 'a8443')
+            vless_apply(v1, 'vless_direct_applied')
+            status, _ = fx.egress(exit_node.link)
+            ctx.check(status == 'succeeded', 'egress_enabled')
+            relay_row = next(r for r in fx.rows() if r['remark'].endswith(FRONT_R))
+            status, _ = fx.relay(relay_row['id'], True)
+            ctx.check(status == 'succeeded', 'relay_enabled')
+            code, relay_uri = fx.link(relay_row['id'], 2446)
+            ctx.check(code == 'ok' and relay_uri, 'relay_link')
+            paths(v1, 'direct')
+
+            # V1 to A:443: TT moves with it behind a new front.
+            v1 = v1_at(FRONT_A, 443, 'a')
+            vless_apply(v1, 'merged_applied')
+            ctx.check(active('tunhub-front'), 'front_started')
+            paths(v1, 'front')
+            state = _front(ctx)
+            ctx.check(state.get('removal', {}).get('crowded') == [FRONT_A], 'two_in_group_a')
+            refused = ctx.rpc(dict(version=1, action='front_plan', payload=json.dumps(
+                dict(enabled=False, observedHash=state.get('observedHash')))))
+            ctx.check(refused.get('code') == 'front_in_use', 'removal_refused_with_two_in_a_group')
+
+            # V1 to B (its form's IP): one resource in each group.
+            v1 = v1_at(FRONT_B, 443, 'b')
+            vless_apply(v1, 'v1_moved_to_b')
+            state = _front(ctx)
+            returns = {r['id']: r['address'] for r in state.get('removal', {}).get('returns', [])}
+            ctx.check(returns == {FRONT_V1: FRONT_B, TT_RES_ID: FRONT_A} and not state['removal']['crowded'],
+                      'removal_possible')
+            if mutation != 'keep_front_on_removal':
+                _front_apply(ctx, 'front_removed', enabled=False)
+            ctx.check(not active('tunhub-front') and remote('test -e /etc/tunhub-front', check=False).returncode != 0,
+                      'front_stopped_and_removed')
+            ctx.check(_front_row(ctx.bundle['version'], FRONT_V1) is not None
+                      and (_front_row(ctx.bundle['version'], FRONT_V1)['listen'],
+                           _front_row(ctx.bundle['version'], FRONT_V1)['port']) == (FRONT_B, 443), 'v1_row_on_b_443')
+            ctx.check({FRONT_A + ':443', FRONT_B + ':443'} <= set(listeners('t')) and listeners('u') == [],
+                      'direct_on_443_tcp_only')
+            observed = ctx.rpc(dict(version=1, action='tt_state', id=WORKSPACE))['tt']['resources']
+            mine = next((r for r in observed if r['id'] == TT_RES_ID), {})
+            ctx.check(mine.get('confirmed') and 'front' not in mine, 'tt_state_direct')
+            vless_state = ctx.rpc(dict(version=1, action='vless_state', id=PANEL_ID))['vlessState']
+            mine = next((r for r in vless_state if r.get('id') == FRONT_V1), {})
+            ctx.check(mine.get('confirmed') and not mine.get('reason'), 'vless_state_confirmed_direct')
+            paths(v1, 'removed')
+            pid = remote('systemctl show -p MainPID --value tunhub-tt@%s' % TT_RES_ID).stdout.decode().strip()
+            _tt_apply(ctx, tt_payload, 'tt_again')
+            ctx.check(remote('systemctl show -p MainPID --value tunhub-tt@%s' % TT_RES_ID).stdout.decode().strip() == pid,
+                      'tt_again_not_restarted')
+
+            # Merged again, then TrustTunnel removed as a protocol.
+            v1 = v1_at(FRONT_A, 443, 'a')
+            vless_apply(v1, 'merged_again')
+            ctx.check(active('tunhub-front') and set(b['id'] for b in _front(ctx).get('backends', []))
+                      == {FRONT_V1, TT_RES_ID}, 'both_behind_front_again')
+            plan = ctx.rpc(dict(version=1, action='protocol_remove_plan', protocol='trusttunnel'))
+            ctx.check(plan.get('code') == 'ok', 'tt_removal_planned')
+            job = ctx.rpc.run_job(dict(version=1, action='submit', id=secrets.token_hex(16), kind='protocol_remove',
+                                       count=4, interval=1, protocol='trusttunnel',
+                                       fingerprint=plan.get('removalPlan', {}).get('fingerprint')), timeout=600)
+            if job['status'] != 'succeeded':
+                print('protocol_remove:', job['status'], lib.codes(job)[-3:], flush=True)
+            ctx.check(job['status'] == 'succeeded', 'tt_protocol_removed')
+            state = _front(ctx)
+            ctx.check(active('tunhub-front') and [b['id'] for b in state.get('backends', [])] == [FRONT_V1]
+                      and not state.get('drift'), 'front_keeps_serving_v1')
+            _, vless_obs, _, awg_obs = _fetch_live_workspace(ctx, meta)
+            ws = _compiler_workspace(meta['vless_specs'] + [v1], vless_obs, endpoint, [], meta['awg_spec'], awg_obs)
+            ctx.check(_exit_label(ctx, ws, FRONT_V1, 'v1-after-tt-removal') == exit_, 'vless_via_exit_after_tt_removal')
+    finally:
+        for proc in tunnels:
+            proc.terminate()
+            proc.wait(10)
+        if bridge is not None:
+            bridge.terminate()
+            bridge.wait(10)
+
+
 SCENARIOS = {
     'runner_upgrade': dict(run=runner_upgrade, timeout=900,
                            mutations={'installer_drops_jobs_db': 'upgrade_preserves_old_job'}),
@@ -3720,6 +3932,8 @@ SCENARIOS = {
     'tls_front_vless': dict(run=tls_front_vless, timeout=2400, mutations={}),
     'tls_front_tt': dict(run=tls_front_tt, timeout=2400, mutations={}),
     'tls_front_probe': dict(run=tls_front_probe, timeout=2400, mutations={}),
+    'tls_front_remove': dict(run=tls_front_remove, timeout=3000,
+                             mutations={'keep_front_on_removal': 'front_stopped_and_removed'}),
     # Measurement only (--only xray_cold_start), not part of the default order.
     'xray_cold_start': dict(run=xray_cold_start, timeout=1500, mutations={}),
 }
@@ -3727,4 +3941,5 @@ ORDER = ['runner_upgrade', 'runner_incidents', 'ssh_guard_fresh', 'ssh_guard_swi
          'ssh_guard_removed', 'ssh_guard_ports', 'ssh_guard_interrupt', 'ssh_guard_queue', 'protocols', 'inbound_isolation', 'tt_metrics_upgrade', 'tt_certificate_takeover', 'tt_listen_move', 'reality_target', 'reality_target_lend',
          'vless_hot_clients', 'inbound_readiness', 'tt_component_update', 'tt_update_rollback', 'awg_update_rollback',
          'tt_update_window', 'awg_update_window',
-         'tls_front', 'tls_front_vless', 'tls_front_tt', 'tls_front_probe', 'upgrade_rollback', 'reboot']
+         'tls_front', 'tls_front_vless', 'tls_front_tt', 'tls_front_probe', 'tls_front_remove', 'upgrade_rollback',
+         'reboot']

@@ -310,11 +310,50 @@ def _converge(store, items, wanted):
         if any(found[i['id']] is None or not subset(normal(wanted(i, found[i['id']])), normal(found[i['id']]))
                for i in group):
             raise VlessError('vless_api_failed')
+        _observed(store, api, {i['id']: found[i['id']] for i in group})
+
+
+def _observed(store, api, rows):
+    """The registry's last observation of rows this module wrote: the next
+    VLESS plan takes them as ours, not as a foreign edit. Adopted rows keep
+    their own fingerprints (managed_existing)."""
+    saved = owned_rows(store)
+    for rid, row in sorted(rows.items()):
+        record = saved.get(rid)
+        if record is None or record.get('adopted') or not record.get('observedHash'):
+            continue
+        detail = api.call('/panel/api/inbounds/get/%d' % row['id'])
+        if not isinstance(detail, dict) or detail.get('id') != row['id']:
+            raise VlessError('vless_api_failed')
+        digest = vless.digest(normal(detail))
+        if record['observedHash'] != digest:
+            with store.db:
+                store.db.execute('INSERT INTO vless_resources VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data',
+                                 (rid, canonical(dict(record, observedHash=digest))))
 
 
 def move(store, items):
     """Rows of a TT job's plan to 127.0.0.1:<internal port>."""
     _converge(store, items, lambda item, row: dict(row, listen=LOOPBACK, port=item['port']))
+
+
+def returning(store, route):
+    """The item of a removal of the front for one route: the row listens on
+    its spec's address again (an adopted one, without a listen of its own
+    in the spec, on its group's address)."""
+    saved = owned_rows(store).get(route['id'])
+    if saved is None or saved.get('deleted') or not saved.get('panelId'):
+        return None
+    spec = saved.get('spec', {})
+    listen = spec['listen'] if 'listen' in spec else route['address']
+    return dict(id=route['id'], protocol='vless', panelId=saved['panelId'], listen=listen,
+                address=address_of(listen), enabled=bool(spec.get('enabled', True)))
+
+
+def release(store, items):
+    """Rows of a removal of the front back to <address>:443, one Xray
+    restart per panel."""
+    _converge(store, items, lambda item, row: dict(row, listen=item['listen'], port=front.TLS_PORT))
 
 
 def unmove(store, items, before):

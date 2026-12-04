@@ -20,7 +20,7 @@ import tt
 import tt_certificates as cert
 import tt_common as common
 import tt_front
-from test_front import A, B
+from test_front import A, B, payload as front_payload
 from test_vless_front import V1, V2, W, FrontVlessCase, resource
 from tt_common import TtError, split_address, toml_loads
 
@@ -316,6 +316,137 @@ class TtFrontTests(FrontTtCase):
             again, _ = egress_config.configure(egressed, egress_config.parse_link(EXIT), 1080, 1081, owned, routes)
         self.assertEqual(egress_config.direct_rules(egressed), [])
         self.assertEqual(again['routing']['rules'], egressed['routing']['rules'])  # Not stale.
+
+
+class FrontRemovalTests(FrontTtCase):
+    """Removing the shared port: each resource goes back to its own
+    address:443 in the front_apply job, or the plan says why it cannot."""
+
+    def setUp(self):
+        super().setUp()
+        self.renewals = []
+        for name, value in (('records', lambda: []), ('renewal_routes', self.renewals.append)):
+            p = patch.object(cert, name, value)
+            p.start()
+            self.patches.append(p)
+
+    def front_state(self):
+        return self.store.request(dict(version=1, action='front_state'))['front']
+
+    def front_plan(self, p):
+        return self.store.request(dict(version=1, action='front_plan', payload=json.dumps(p)))
+
+    def front_job(self, p, number):
+        p = dict(p, observedHash=self.front_state()['observedHash'])
+        planned = self.front_plan(p)
+        self.assertEqual(planned['code'], 'ok', planned)
+        req = dict(version=1, action='submit', id='%032x' % number, kind='front_apply', count=5, interval=1,
+                   payload=json.dumps(p), fingerprint=planned['front']['fingerprint'])
+        self.assertEqual(self.store.request(req)['code'], 'ok')
+        return self.finish(req)
+
+    def separate(self):
+        """An empty front, then V1 on A and T1 on B behind it: one each."""
+        self.egress = EGRESS
+        self.assertEqual(self.front_job(front_payload(acme=20080), 1)['status'], 'succeeded')
+        self.apply(self.payload(resource(V1, A, 'v1.example')), 2)
+        self.tt_apply(self.tt_payload(endpoint(T1, B)), 3)
+        self.assertEqual(sorted(front.backends(front.load())), sorted([V1, T1]))
+
+    def test_removal_returns_vless_and_tt_to_their_addresses(self):
+        self.separate()
+        removal = self.front_state()['removal']
+        self.assertEqual(([r['id'] for r in removal['returns']], removal['crowded'], removal['busy']),
+                         (sorted([V1, T1]), [], []))
+        planned = self.front_plan(dict(enabled=False, observedHash=self.front_state()['observedHash']))
+        self.assertEqual({r['id']: r['address'] for r in planned['front']['returns']}, {V1: A, T1: B})
+        job = self.front_job(dict(enabled=False), 4)
+        self.assertEqual(job['status'], 'succeeded', job['events'][-3:])
+        self.assertEqual((self.row(V1)['listen'], self.row(V1)['port']), (A, 443))
+        self.assertEqual(self.listen(T1), (B, 443, False))  # QUIC does not come back by itself.
+        self.assertNotIn('placed', tt.owned(self.store)[T1])
+        self.assertEqual(self.settings(T1)['forward_protocol'], client_egress.forward(10808))  # The exit stays.
+        self.assertIn((A, 443, 'xray'), self.system.foreign)
+        self.assertIn((B, 443, 'tt'), self.system.foreign)
+        self.assertFalse(self.system.active or front.STATE.exists() or front.ROOT.exists())
+        self.assertEqual(self.renewals[-1], None)  # certbot renews on its own port 80.
+        # The rows the removal wrote are ours: V1's form moving it onto B
+        # (TT's address) merges again instead of a foreign-edit conflict.
+        self.assertEqual(self.preview(self.payload(resource(V1, B, 'v1.example'), confirm=False))['front']['moves'],
+                         [dict(id=T1, protocol='tt', address=B)])
+        # Both are direct resources again: their next jobs change nothing.
+        self.assertNotIn('front', self.preview(self.payload(resource(V1, A, 'v1.example'))))
+        self.host.calls.clear()
+        self.tt_apply(self.tt_payload(endpoint(T1, B)), 5)
+        self.assertEqual(self.host.restarts(), [])
+
+    def test_a_direct_holder_moving_onto_a_shared_address_asks_for_the_front(self):
+        # V1 holds B:443 directly; its form moves it to A:443, held by TT.
+        import vless
+        p = patch.object(vless, 'port_available', self.system.available)
+        p.start()
+        self.patches.append(p)
+        self.tt_apply(self.tt_payload(endpoint(T1, A)), 1)
+        self.apply(self.payload(resource(V1, B, 'v1.example')), 2)
+        shown = self.preview(self.payload(resource(V1, A, 'v1.example'), confirm=False))['front']
+        self.assertEqual((shown['required'], shown['moves']), (True, [dict(id=T1, protocol='tt', address=A)]))
+        self.apply(self.payload(resource(V1, A, 'v1.example'), confirm=True), 3)
+        self.assertEqual(sorted(self.front_map(A)), ['tt.example', 'v1.example'])
+        self.assertEqual(self.row(V1)['listen'], '127.0.0.1')
+
+    def test_two_resources_in_a_group_keep_the_front(self):
+        self.apply(self.moved()[2], 2)  # The wildcard W shares A with V1.
+        removal = self.front_state()['removal']
+        self.assertEqual(removal['crowded'], [A])
+        planned = self.front_plan(dict(enabled=False, observedHash=self.front_state()['observedHash']))
+        self.assertEqual(planned['code'], 'front_in_use')
+
+    def test_a_wildcard_resource_alone_returns_to_the_wildcard(self):
+        self.assertEqual(self.front_job(front_payload(), 1)['status'], 'succeeded')
+        self.apply(self.payload(resource(W, '0.0.0.0', 'w.example')), 2)
+        self.assertEqual(self.row(W)['listen'], '127.0.0.1')
+        self.assertEqual(self.front_job(dict(enabled=False), 3)['status'], 'succeeded')
+        self.assertEqual((self.row(W)['listen'], self.row(W)['port']), ('0.0.0.0', 443))
+        self.assertFalse(self.system.active)
+
+    def test_a_failed_return_puts_resources_and_front_back(self):
+        self.separate()
+        rows, record, state = copy.deepcopy(self.row(V1)), tt.owned(self.store)[T1], front.load()
+        original = tt_front.release
+
+        def release(store, items):  # TT is back on B, then the job fails.
+            original(store, items)
+            raise TtError('tt_failed')
+        with patch.object(tt_front, 'release', release):
+            job = self.front_job(dict(enabled=False), 4)
+        self.assertEqual(job['status'], 'failed')
+        self.api.bind()
+        self.assertEqual((self.row(V1)['listen'], self.row(V1)['port']), (rows['listen'], rows['port']))
+        self.assertEqual(tt.owned(self.store)[T1], record)
+        self.assertEqual(self.listen(T1), ('127.0.0.1', record['placed'], False))
+        self.assertEqual(front.load(), state)
+        self.assertTrue(self.system.active and {(A, 443), (B, 443)} <= self.system.bound)
+        self.assertEqual(self.renewals[-1], state['acmePort'])
+
+    def test_removing_a_protocol_drops_its_routes_and_keeps_the_front(self):
+        import protocol_remove
+        self.separate()
+        self.assertFalse(protocol_remove.drop_front_routes('amneziawg', 'a' * 32))
+        # The job's last step, as for TT with nothing left to check.
+        job = protocol_remove.ProtocolRemoval(self.store, dict(id='b' * 32, protocol='trusttunnel', fingerprint='f'))
+        job.directory.mkdir()
+        job.record_file.write_text(json.dumps(dict(protocol='trusttunnel', fingerprint='f', paths=[], units=[],
+                                                   containers=[], interfaces=[])))
+        with patch.object(protocol_remove, 'prune_quarantines', lambda *a, **k: None), \
+                patch.object(self.store, 'checkpoint', lambda *a: None):
+            job.step(3)
+        self.assertEqual(list(front.backends(front.load())), [V1])
+        self.assertEqual(tt.owned(self.store), {})
+        self.assertTrue(self.system.active)
+        self.assertNotIn('tt.example', self.front_map(B))
+        self.assertTrue(protocol_remove.drop_front_routes('vless', 'c' * 32))
+        self.assertEqual(front.backends(front.load()), {})
+        self.assertTrue(self.system.active)  # The front stays without routes.
 
 
 class AcmeThroughFrontTests(unittest.TestCase):

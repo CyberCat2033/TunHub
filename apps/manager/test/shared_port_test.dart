@@ -31,63 +31,74 @@ SharedPortHolder _holder({bool tls = true}) => (
   serverNames: const ['www.example.com'],
 );
 
-TlsFrontState _front({bool enabled = true, List<Object?>? routes}) =>
-    TlsFrontState.fromJson({
-      'observedHash': _hash,
-      'installed': enabled,
-      'version': enabled ? '2.8' : null,
-      'enabled': enabled,
-      'active': enabled,
-      'http': enabled,
-      'acmePort': enabled ? 20001 : 0,
-      'groups': [
-        {
-          'address': '203.0.113.10',
-          'tls': enabled ? 'front' : 'busy',
-          'tlsProgram': enabled ? null : 'other',
-          'default': enabled && routes == null ? _vlessId : null,
-          'defaultKind': 'reality',
-          'routes':
-              routes ??
-              (enabled
-                  ? [
-                      {
-                        'id': _vlessId,
-                        'kind': 'reality',
-                        'serverNames': ['www.example.com'],
-                        'port': 20010,
-                      },
-                      {
-                        'id': _ttId,
-                        'kind': 'tt',
-                        'serverNames': ['vpn.example.com'],
-                        'port': 20011,
-                      },
-                    ]
-                  : []),
-        },
-      ],
-      'backends': [
-        if (enabled && routes == null) ...[
-          {
-            'id': _vlessId,
-            'address': '203.0.113.10',
-            'port': 20010,
-            'kind': 'reality',
-            'listening': true,
-          },
-          {
-            'id': _ttId,
-            'address': '203.0.113.10',
-            'port': 20011,
-            'kind': 'tt',
-            'listening': true,
-          },
-        ],
-      ],
-      'drift': false,
-      'foreign': <Object?>[],
-    });
+TlsFrontState _front({
+  bool enabled = true,
+  List<Object?>? routes,
+  Map<String, Object?>? extra,
+}) => TlsFrontState.fromJson({
+  'observedHash': _hash,
+  'installed': enabled,
+  'version': enabled ? '2.8' : null,
+  'enabled': enabled,
+  'active': enabled,
+  'http': enabled,
+  'acmePort': enabled ? 20001 : 0,
+  'groups': [
+    {
+      'address': '203.0.113.10',
+      'tls': enabled ? 'front' : 'busy',
+      'tlsProgram': enabled ? null : 'other',
+      'default': enabled && routes == null ? _vlessId : null,
+      'defaultKind': 'reality',
+      'routes':
+          routes ??
+          (enabled
+              ? [
+                  {
+                    'id': _vlessId,
+                    'kind': 'reality',
+                    'serverNames': ['www.example.com'],
+                    'port': 20010,
+                  },
+                  {
+                    'id': _ttId,
+                    'kind': 'tt',
+                    'serverNames': ['vpn.example.com'],
+                    'port': 20011,
+                  },
+                ]
+              : []),
+    },
+  ],
+  'backends': [
+    if (enabled && routes == null) ...[
+      {
+        'id': _vlessId,
+        'address': '203.0.113.10',
+        'port': 20010,
+        'kind': 'reality',
+        'listening': true,
+      },
+      {
+        'id': _ttId,
+        'address': '203.0.113.10',
+        'port': 20011,
+        'kind': 'tt',
+        'listening': true,
+      },
+    ],
+  ],
+  'drift': false,
+  'foreign': <Object?>[],
+  // Both resources share one IP: the front cannot be removed.
+  'removal': {
+    'returns': <Object?>[],
+    'crowded': [if (enabled && routes == null) '203.0.113.10'],
+    'missing': <Object?>[],
+    'busy': <Object?>[],
+  },
+  ...?extra,
+});
 
 Future<void> _sized(
   WidgetTester tester,
@@ -437,16 +448,110 @@ void main() {
         await tester.tap(find.text(l.frontDetails));
         await tester.pumpAndSettle();
         expect(find.text('127.0.0.1:20010'), findsOneWidget);
-        // Routes: removing is unavailable, with the reason.
+        // Two resources on one IP: removing is unavailable, with the IP.
         final remove = tester.widget<AppDangerButton>(
           find.byKey(const ValueKey('front-disable')),
         );
         expect(remove.onPressed, isNull);
-        expect(find.text(l.frontDisableBlocked), findsOneWidget);
+        expect(find.text(l.frontRemoveCrowded('203.0.113.10')), findsOneWidget);
         expect(tester.takeException(), isNull);
         await _dispose(tester, runner);
       });
     }
+
+    for (final (width, scale) in [(390.0, 2.0), (1400.0, 1.0)]) {
+      testWidgets('one resource per IP: removal lists the returns at '
+          '$width ×$scale', (tester) async {
+        final runner = _runner()
+          ..front = _front(
+            extra: {
+              'removal': {
+                'returns': [
+                  {
+                    'id': _vlessId,
+                    'kind': 'reality',
+                    'address': '203.0.113.10',
+                  },
+                  {'id': _ttId, 'kind': 'tt', 'address': '2001:db8::5'},
+                ],
+              },
+            },
+          );
+        await _sized(
+          tester,
+          width,
+          scale,
+          SingleChildScrollView(
+            child: SharedPortCard(controller: runner, serverId: 'fixture'),
+          ),
+        );
+        final l = _l(tester);
+        expect(
+          find.byKey(const ValueKey('front-disable-blocked')),
+          findsNothing,
+        );
+        final remove = find.byKey(const ValueKey('front-disable'));
+        expect(tester.widget<AppDangerButton>(remove).onPressed, isNotNull);
+        await tester.ensureVisible(remove);
+        await tester.tap(remove);
+        await tester.pumpAndSettle();
+        expect(find.text(l.frontRemoveBody), findsOneWidget);
+        expect(find.byKey(ValueKey('front-return-$_vlessId')), findsOneWidget);
+        expect(find.text('203.0.113.10:443'), findsOneWidget);
+        expect(find.text('[2001:db8::5]:443'), findsOneWidget);
+        expect(find.text(l.frontRemoveQuic), findsOneWidget);
+        expect(find.text(l.frontJoinBreak), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.tap(find.text(l.sshCancel));
+        await tester.pumpAndSettle();
+        await _dispose(tester, runner);
+      });
+    }
+
+    testWidgets('drift: removed package, hand edit, new IP', (tester) async {
+      final runner = _runner()
+        ..front = _front(
+          extra: {
+            'drift': true,
+            'active': false,
+            'issues': ['package', 'inactive'],
+            'pending': ['198.51.100.20'],
+          },
+        );
+      await _sized(
+        tester,
+        390,
+        1,
+        SingleChildScrollView(
+          child: SharedPortCard(controller: runner, serverId: 'fixture'),
+        ),
+      );
+      final l = _l(tester);
+      expect(find.text(l.frontPackageMissing), findsOneWidget);
+      expect(find.text(l.frontInactive), findsNothing);
+      expect(find.text(l.frontPending('198.51.100.20')), findsOneWidget);
+      runner.front = _front(
+        extra: {
+          'drift': true,
+          'issues': ['config'],
+        },
+      );
+      await _sized(
+        tester,
+        390,
+        1,
+        SingleChildScrollView(
+          child: SharedPortCard(
+            key: UniqueKey(),
+            controller: runner,
+            serverId: 'fixture',
+          ),
+        ),
+      );
+      expect(find.text(l.frontEdited), findsOneWidget);
+      expect(find.text(l.frontPending('198.51.100.20')), findsNothing);
+      await _dispose(tester, runner);
+    });
 
     testWidgets('without a front: one line and Enable', (tester) async {
       final runner = _runner()..front = _front(enabled: false);
@@ -489,7 +594,7 @@ void main() {
       );
       final l = _l(tester);
       expect(find.text(l.frontGroupEmpty), findsOneWidget);
-      expect(find.text(l.frontDisableBlocked), findsNothing);
+      expect(find.byKey(const ValueKey('front-disable-blocked')), findsNothing);
       runner.front = _front(enabled: false);
       await _sized(
         tester,

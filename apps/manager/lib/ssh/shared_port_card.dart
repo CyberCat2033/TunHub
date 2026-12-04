@@ -89,18 +89,72 @@ class _SharedPortCardState extends State<SharedPortCard> {
     });
   }
 
-  Future<void> _disable(BuildContext context) async {
+  /// Asks before removing the front: what goes back to its own IP:443 and
+  /// the short break while the services restart.
+  Future<void> _disable(BuildContext context, TlsFrontState front) async {
     final l = AppLocalizations.of(context);
+    final theme = Theme.of(context);
+    final returns = front.removal.returns;
     final confirmed = await confirmAppDanger(
       context,
       title: l.frontDisableTitle,
-      message: l.frontDisableHelp,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(returns.isEmpty ? l.frontDisableHelp : l.frontRemoveBody),
+          if (returns.isNotEmpty) ...[
+            const SizedBox(height: AppLayout.gap),
+            Text(l.frontRemoveReturns, style: theme.textTheme.titleSmall),
+            for (final r in returns)
+              ListTile(
+                key: ValueKey('front-return-${r.id}'),
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.call_split),
+                title: Text(_name(r.id, r.kind)),
+                subtitle: Text(
+                  r.address.contains(':')
+                      ? '[${r.address}]:$sharedTlsPort'
+                      : '${r.address}:$sharedTlsPort',
+                ),
+              ),
+            if (returns.any((r) => r.kind == 'tt')) ...[
+              const SizedBox(height: AppLayout.smallGap),
+              AppNotice(
+                message: l.frontRemoveQuic,
+                icon: Icons.info_outline,
+                margin: EdgeInsets.zero,
+              ),
+            ],
+            const SizedBox(height: AppLayout.smallGap),
+            AppNotice(
+              message: l.frontJoinBreak,
+              icon: Icons.timer_outlined,
+              margin: EdgeInsets.zero,
+            ),
+          ],
+        ],
+      ),
       confirmLabel: l.frontDisable,
       cancelLabel: l.sshCancel,
       confirmKey: const ValueKey('front-disable-confirm'),
     );
     if (!confirmed || !mounted) return;
     await _apply((f) => f.disablePayload());
+  }
+
+  /// Why the front cannot be removed now, null when it can.
+  String? _removeBlocked(AppLocalizations l, TlsFrontRemoval removal) {
+    if (removal.crowded.isNotEmpty) {
+      return l.frontRemoveCrowded(removal.crowded.join(', '));
+    }
+    if (removal.missing.isNotEmpty) {
+      return l.frontRemoveMissing(removal.missing.join(', '));
+    }
+    if (removal.busy.isNotEmpty) {
+      return l.frontRemoveBusy(removal.busy.join(', '));
+    }
+    return null;
   }
 
   @override
@@ -115,6 +169,9 @@ class _SharedPortCardState extends State<SharedPortCard> {
       final job = c.selected?.kind == 'front_apply' ? c.selected : null;
       final running = working || job?.terminal == false;
       final busy = running || c.busy || !c.canRequestAction;
+      final blocked = front != null && front.enabled
+          ? _removeBlocked(l, front.removal)
+          : null;
       return AppSettingsSection(
         key: const ValueKey('shared-port-card'),
         title: l.frontTitle,
@@ -158,10 +215,28 @@ class _SharedPortCardState extends State<SharedPortCard> {
                   ),
                 ),
               ] else ...[
-                if (!front!.active)
+                if (front!.issues.contains('package'))
+                  AppNotice(
+                    key: const ValueKey('front-package-missing'),
+                    message: l.frontPackageMissing,
+                    error: true,
+                  )
+                else if (!front.active)
                   AppNotice(message: l.frontInactive, error: true)
+                else if (front.issues.contains('config'))
+                  AppNotice(
+                    key: const ValueKey('front-edited'),
+                    message: l.frontEdited,
+                    error: true,
+                  )
                 else if (front.drift)
                   AppNotice(message: l.frontDrift, error: true),
+                if (front.pending.isNotEmpty)
+                  AppNotice(
+                    key: const ValueKey('front-pending'),
+                    message: l.frontPending(front.pending.join(', ')),
+                    icon: Icons.info_outline,
+                  ),
                 Text(l.frontEnabledSummary),
                 for (final group in front.groups)
                   _Group(
@@ -210,20 +285,21 @@ class _SharedPortCardState extends State<SharedPortCard> {
                 Align(
                   alignment: AlignmentDirectional.centerStart,
                   child: AppDisabledReason(
-                    reason: front.hasRoutes ? l.frontDisableBlocked : null,
+                    reason: blocked,
                     child: AppDangerButton.text(
                       key: const ValueKey('front-disable'),
-                      onPressed: busy || front.hasRoutes
+                      onPressed: busy || blocked != null
                           ? null
-                          : () => _disable(context),
+                          : () => _disable(context, front),
                       icon: const Icon(Icons.link_off),
                       child: Text(l.frontDisable),
                     ),
                   ),
                 ),
-                if (front.hasRoutes)
+                if (blocked != null)
                   Text(
-                    l.frontDisableBlocked,
+                    blocked,
+                    key: const ValueKey('front-disable-blocked'),
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: theme.colorScheme.onSurfaceVariant,
                     ),

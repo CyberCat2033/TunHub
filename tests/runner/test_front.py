@@ -515,6 +515,27 @@ class JobTests(FrontTestCase):
         runner.sweep_front()
         self.assertEqual(self.state()['runtime'], [])
 
+    def test_state_names_what_differs_without_correcting_it(self):
+        self.found = [A]
+        self.apply('a', payload())
+        front.runtime_add(A, 'probe.example', 30000)  # A probe's slot is no hand edit.
+        state = self.state()
+        self.assertEqual((state['drift'], state['issues'], state['pending']), (False, [], []))
+        self.found = [A, B]  # A new public address: the front takes it at its next apply.
+        self.assertEqual((self.state()['pending'], self.state()['drift']), ([B], False))
+        front.CONFIG.write_text(front.CONFIG.read_text().replace('timeout client 1h', 'timeout client 2h'))
+        self.assertEqual(self.state()['issues'], ['config'])
+        self.system.stop()
+        self.assertEqual(self.state()['issues'], ['inactive', 'config'])
+        self.mock(front, 'version', lambda: None)  # The haproxy package was removed.
+        state = self.state()
+        self.assertEqual((state['issues'], state['drift'], state['installed']), (['package', 'inactive', 'config'], True, False))
+        self.assertIn('timeout client 2h', front.CONFIG.read_text())  # Nothing is corrected.
+        self.mock(front, 'version', lambda: (2, 0))
+        self.apply('b', payload())
+        state = self.state()
+        self.assertEqual((state['issues'], state['pending'], sorted(front.load()['bound']['tls'])), ([], [], sorted([A, B])))
+
     def test_state_before_any_front_reports_foreign_listeners(self):
         self.system.foreign = [(A, 443, 'nginx'), ('::', 80, 'haproxy')]
         state = self.state()

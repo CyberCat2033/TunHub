@@ -644,6 +644,14 @@ def renewal_route(base, port):
         atomic_file(path, new.encode(), os.stat(path).st_mode & 0o777)
 
 
+def renewal_routes(port):
+    """renewal_route of every ACME certificate: after the front was removed
+    (None: certbot's own port 80) or put back."""
+    for r in records():
+        if r.get('mode') == 'acme':
+            renewal_route(path_for(r['id']), port)
+
+
 def issue(p, renew=False):
     dns_check(p)
     port = acme_port()

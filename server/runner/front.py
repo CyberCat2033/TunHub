@@ -473,6 +473,28 @@ def backends(state):
     return result
 
 
+def removal(state, found, held):
+    """What removing the front with its resources does. Each resource goes
+    back to its own address:443 (``returns``: id, kind, address). Possible
+    only when every group the front serves has at most one resource
+    (``crowded``: those with more; a wildcard one counts in every group of
+    its family, so it returns to the wildcard only alone), every concrete
+    address is still on the server (``missing``) and no foreign service
+    holds 443 where a wildcard resource binds again (``busy``)."""
+    if state is None:
+        return dict(returns=[], crowded=[], missing=[], busy=[])
+    routed = backends(state)
+    returns = [dict(id=rid, kind=route['kind'], address=address) for rid, (address, route) in sorted(routed.items())]
+    crowded = [a for a in state['bound']['tls'] if len(effective(state['groups'], a)[0]) > 1]
+    wild = {r['address'] for r in returns if r['address'] in ('0.0.0.0', '::')}
+    missing = sorted({r['address'] for r in returns if r['address'] not in wild and r['address'] not in found},
+                     key=_sort_key)
+    busy = [a for a in sorted(found, key=_sort_key) if a not in state['bound']['tls']
+            and ('::' in wild or '0.0.0.0' in wild and family(a) == 4)
+            and port_status(a, TLS_PORT, held)[0] == 'busy']
+    return dict(returns=returns, crowded=crowded, missing=missing, busy=busy)
+
+
 def allocate(rid, taken):
     """A free internal port for resource ``rid``: the same on every call for
     the same system (the plan's fingerprint covers it), none of ``taken``."""
@@ -896,21 +918,29 @@ def plan_value(store, p, job_id=None):
     if not p['enabled']:
         if old is None:
             raise FrontError('front_missing')
-        if any(g['routes'] for g in old['groups']):
-            raise FrontError('front_in_use')  # Resources go back to IP:443 first.
-        value = dict(enabled=False, old=old, groups=[], install=False)
+        # Its resources go back to their own address:443 in the same job.
+        leave = removal(old, addresses(), listeners())
+        if leave['crowded']:
+            raise FrontError('front_in_use')
+        if leave['missing']:
+            raise FrontError('front_address_missing')
+        if leave['busy']:
+            raise FrontError('front_port_busy')
+        value = dict(enabled=False, old=old, groups=[], install=False, returns=leave['returns'])
     else:
         found = addresses()
         groups = desired(p, found, listeners())
         value = dict(enabled=True, old=old, groups=groups, install=current is None,
                      http=p['http'], acmePort=p['acmePort'], new=state_for(p, groups))
-    value['fingerprint'] = digest(dict(payload=p, old=old, groups=value['groups'], install=value['install']))
+    value['fingerprint'] = digest(dict(payload=p, old=old, groups=value['groups'], install=value['install'],
+                                       returns=value.get('returns')))
     return value
 
 
 def plan(store, req):
     value = plan_value(store, decode(req['payload']))
-    return dict(fingerprint=value['fingerprint'], install=value['install'], groups=value['groups'])
+    return dict(fingerprint=value['fingerprint'], install=value['install'], groups=value['groups'],
+                returns=value.get('returns', []))
 
 
 def public(store=None):
@@ -937,7 +967,7 @@ def public(store=None):
             except FrontError:
                 pass
         groups.append(entry)
-    drift = bool(state) and (not active or bool(observe(state)))
+    issues = problems(state, active, current) if state else []
     # Whether something listens on each backend port (a disabled inbound or
     # one moved by hand in 3x-ui does not).
     listening = [dict(id=rid, address=address, port=route['port'], kind=route['kind'],
@@ -946,8 +976,41 @@ def public(store=None):
     return dict(installed=current is not None, version='%d.%d' % current if current else None,
                 enabled=state is not None, active=active, observedHash=observed(state),
                 http=state['http'] if state else False, acmePort=state['acmePort'] if state else 0,
-                groups=groups, backends=listening, runtime=list(state.get('runtime', [])) if state else [], drift=drift,
-                foreign=[e for e in held if e['program'] != 'front'])
+                groups=groups, backends=listening, runtime=list(state.get('runtime', [])) if state else [],
+                drift=bool(issues), issues=issues, foreign=[e for e in held if e['program'] != 'front'],
+                # Public addresses that appeared after the last apply: the
+                # front takes them (variant (a)) at its next apply.
+                pending=[a for a in sorted(found, key=_sort_key) if state and a not in state['bound']['tls']
+                         and port_status(a, TLS_PORT, held)[0] != 'busy'],
+                removal=removal(state, found, held))
+
+
+def edited(state):
+    """The front's files differ from what the runner wrote for ``state``
+    (a hand edit). The slot backends at the end of the config follow the
+    runtime routes and are not compared."""
+    files = render(state)
+    config = files.pop(ROOT / 'haproxy.cfg').decode()
+    actual = _read(CONFIG)
+    marker = '\nbackend tunhub_p0\n'
+    if actual is None or actual.split(marker)[0] != config.split(marker)[0]:
+        return True
+    return _read(STUB) != STUB_TEXT.decode() or _read(UNIT) != UNIT_TEXT
+
+
+def problems(state, active, current):
+    """Why the front differs from ``state``, read from the system, as short
+    codes the app shows: package (haproxy removed), inactive (the service
+    stopped), listener, map, api (observe), config (files edited by hand).
+    Nothing is corrected: the next apply writes everything again."""
+    result = [] if current is not None else ['package']
+    result += ['inactive'] if not active else sorted(set(observe(state)))
+    try:
+        if edited(state):
+            result.append('config')
+    except FrontError:
+        result.append('config')
+    return result
 
 
 # ------------------------------------------------------------------ runtime routes
@@ -1109,6 +1172,12 @@ class FrontApply:
             raise FrontError('front_conflict')
         value['snapshot'] = snapshot()
         value['requestHash'] = digest(self.req['payload'])
+        if value.get('returns'):
+            # The removal moves its resources back: what undo puts back,
+            # read before any effect.
+            import front_join
+            value['items'] = front_join.returning(self.store, value['returns'])
+            value['moved'] = front_join.capture(self.store, value['items'])
         atomic_file(self.path, canonical(value).encode())
 
     def step(self, checkpoint):
@@ -1131,14 +1200,34 @@ class FrontApply:
                 if value['enabled']:
                     start_or_reload(value.get('unitChanged', False))
                 else:
+                    # Runtime routes left by a probe end with the front (a
+                    # live probe refuses the job's submit: probe_busy).
                     remove_files()
             elif checkpoint == 4:
                 if value['enabled']:
                     confirm()
                 elif not settle(absent):
                     raise FrontError('front_service_failed')
+        if not value['enabled'] and value.get('items') and checkpoint in (3, 4):
+            self.leave(value, checkpoint)
         with self.store.db:
             self.store.checkpoint(self.req['id'], checkpoint + 1, EVENTS[checkpoint], COUNT)
+
+    def leave(self, value, checkpoint):
+        """Once the front released their addresses: the resources listen on
+        their own address:443 again (QUIC of TrustTunnel stays off, its exit
+        stays), certbot renews on its own port 80; confirmed by reading."""
+        import front_join
+        import tt_certificates
+        if checkpoint == 3:
+            if not settle(absent):
+                raise FrontError('front_service_failed')
+            if not value.get('releasing'):
+                self.mark(value, 'releasing')
+            front_join.release(self.store, value['items'])
+        elif not settle(lambda: all(not port_available(i['address'], TLS_PORT) for i in value['items'] if i['enabled'])):
+            raise FrontError('front_service_failed')
+        tt_certificates.renewal_routes(None)
 
     def configure(self, value):
         def unit_changed():
@@ -1156,8 +1245,15 @@ class FrontApply:
         if value.get('started'):
             if not value.get('rollingBack'):
                 self.mark(value, 'rollingBack')
+            if value.get('releasing'):
+                # Resources leave their addresses before the front takes them.
+                import front_join
+                front_join.unrelease(self.store, value['items'], value['moved'])
             with lock():
                 restore(value['snapshot'])
+            if value.get('releasing'):
+                import tt_certificates
+                tt_certificates.renewal_routes(tt_certificates.acme_port(value['snapshot']['state']))
         self.mark(value, 'rolledBack')
 
 
