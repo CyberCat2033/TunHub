@@ -1116,7 +1116,14 @@ class InboundsPanelState extends State<InboundsPanel> {
       return;
     }
     if (inbound?.spec.containsKey('adoption') == true) {
-      final spec = await editAdoptedResource(context, inbound!.spec);
+      final sniRejected =
+          runner != null && await adoptedSniRejected(runner!, inbound!.spec);
+      if (!context.mounted) return;
+      final spec = await editAdoptedResource(
+        context,
+        inbound!.spec,
+        sniRejected: sniRejected,
+      );
       if (spec == null) return;
       return saveAndApply(
         controller,

@@ -1428,6 +1428,7 @@
   "sshHardenSudoRequired": "The new account must require a password for sudo.",
   "sshHardenStorageFailed": "Could not save the access details. The server transition has not been committed.",
   "vpnAdopt": "Manage client access",
+  "vpnAdoptSniRejected": "Clients with this profile will not connect: the inbound gives them an SNI that is not in its REALITY server names. Fix the SNI in the panel.",
   "vpnAdoptWarning": "TunHub will manage access for its clients. Existing settings and users will be preserved.",
   "vpnAdopting": "Waiting for management to be confirmed",
   "vpnAdoptUnsupported": "This connection cannot be imported with its current settings. No server settings were changed.",

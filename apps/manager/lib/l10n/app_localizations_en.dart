@@ -3795,6 +3795,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get vpnAdopt => 'Manage client access';
 
   @override
+  String get vpnAdoptSniRejected =>
+      'Clients with this profile will not connect: the inbound gives them an SNI that is not in its REALITY server names. Fix the SNI in the panel.';
+
+  @override
   String get vpnAdoptWarning =>
       'TunHub will manage access for its clients. Existing settings and users will be preserved.';
 

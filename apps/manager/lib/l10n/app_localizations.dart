@@ -6674,6 +6674,12 @@ abstract class AppLocalizations {
   /// **'Manage client access'**
   String get vpnAdopt;
 
+  /// No description provided for @vpnAdoptSniRejected.
+  ///
+  /// In en, this message translates to:
+  /// **'Clients with this profile will not connect: the inbound gives them an SNI that is not in its REALITY server names. Fix the SNI in the panel.'**
+  String get vpnAdoptSniRejected;
+
   /// No description provided for @vpnAdoptWarning.
   ///
   /// In en, this message translates to:

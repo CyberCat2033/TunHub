@@ -3803,6 +3803,10 @@ class AppLocalizationsRu extends AppLocalizations {
   String get vpnAdopt => 'Управлять доступами клиентов';
 
   @override
+  String get vpnAdoptSniRejected =>
+      'Клиенты с этим профилем не подключатся: подключение выдаёт им SNI, которого нет в его списке REALITY serverNames. Исправьте SNI в панели.';
+
+  @override
   String get vpnAdoptWarning =>
       'TunHub будет управлять доступами своих клиентов. Текущие настройки и пользователи сохранятся.';
 
