@@ -1194,9 +1194,12 @@ class _RealityTargetPageState extends State<RealityTargetPage> {
           l.realityConnectUnknown,
           // Runner v117: the SNI of a resource on the shared port is checked
           // only from the device's known address.
-          candidate.fromMihomo?.code == 'probe_device_unknown'
-              ? l.connectionDeviceUnknown
-              : l.realityConnectUnknownHelp,
+          switch (candidate.fromMihomo?.code) {
+            'probe_device_unknown' => l.connectionDeviceUnknown,
+            // Runner v118: the form's IP is not on the shared port.
+            'probe_address_unavailable' => l.connectionAddressUnavailable,
+            _ => l.realityConnectUnknownHelp,
+          },
         ),
         RealityConnectOutcome.cancelled => (
           AppOperationTone.neutral,

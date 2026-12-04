@@ -6914,6 +6914,12 @@ abstract class AppLocalizations {
   /// **'Check interrupted. The server will remove temporary access automatically.'**
   String get connectionCleanupPending;
 
+  /// No description provided for @connectionAddressUnavailable.
+  ///
+  /// In en, this message translates to:
+  /// **'The shared port does not hold the IP address of the form, so the check through port 443 there is not run.'**
+  String get connectionAddressUnavailable;
+
   /// No description provided for @connectionDeviceUnknown.
   ///
   /// In en, this message translates to:

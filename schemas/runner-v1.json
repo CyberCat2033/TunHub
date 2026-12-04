@@ -1146,6 +1146,7 @@
     "probe_route",
     "probe_cleanup",
     "probe_device_unknown",
+    "probe_address_unavailable",
     "xray_check_failed",
     "xray_check_coverage",
     "xray_check_changed",

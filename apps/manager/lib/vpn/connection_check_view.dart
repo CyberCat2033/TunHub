@@ -30,6 +30,7 @@ String connectionCheckMessage(AppLocalizations l, ConnectionCheck check) {
     'diagnostic_access' || 'server_unavailable' => l.connectionAccessRequired,
     'cleanup_pending' => l.connectionCleanupPending,
     'probe_device_unknown' => l.connectionDeviceUnknown,
+    'probe_address_unavailable' => l.connectionAddressUnavailable,
     'changed' => l.connectionChanged,
     'runtime_unavailable' || 'core_failure' => l.connectionCoreUnavailable,
     'input_limit' ||

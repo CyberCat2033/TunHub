@@ -1651,6 +1651,19 @@ void main() {
       l.connectionDeviceUnknown,
     );
     expect(l.connectionDeviceUnknown, startsWith('Сервер не определил адрес'));
+    // Runner v118: the form's IP is not on the shared port.
+    expect(
+      connectionCheckMessage(
+        l,
+        ConnectionCheck(
+          status: ConnectionCheckStatus.notTested,
+          code: 'probe_address_unavailable',
+          at: now,
+        ),
+      ),
+      l.connectionAddressUnavailable,
+    );
+    expect(l.connectionAddressUnavailable, startsWith('Общий порт не держит'));
   });
 
   testWidgets('ConnectionCheckView disables button when another check is busy', (

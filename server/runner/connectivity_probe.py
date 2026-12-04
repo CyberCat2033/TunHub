@@ -335,9 +335,11 @@ def front_route(payload):
     """Where a check of 443 goes through the TLS front: {address} or, for the
     SNI of a route of that group, {address, src}; None without a front.
 
-    The address is the form's (the device dials it), else the one the device
-    reached SSH on (the app dials the server's host), else the edited
-    resource's group, else the first IPv4 the front holds. A route limited to the device needs its address: when
+    The address is the form's (the device dials it; one the front does not
+    hold is refused, probe_address_unavailable: the check would test another
+    place). Without it, the one the device reached SSH on (the app dials the
+    server's host), else the edited resource's group, else the first IPv4 the
+    front holds. A route limited to the device needs its address: when
     the session names none (or another family), the check is refused
     (probe_device_unknown) instead of taking every client of that SNI."""
     import front
@@ -352,9 +354,10 @@ def front_route(payload):
         return None
     peer = ssh_peer()
     own = front.backends(state).get(payload.get('resource'))
-    wanted = str(ipaddress.ip_address(payload['address'])) if 'address' in payload else None
-    if wanted in bound:
-        address = wanted
+    if 'address' in payload:
+        address = str(ipaddress.ip_address(payload['address']))
+        if address not in bound:
+            raise ProbeError('probe_address_unavailable')
     elif peer is not None and peer[1] in bound:
         address = peer[1]
     elif own is not None and own[0] in bound:

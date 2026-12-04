@@ -539,9 +539,13 @@ class FrontTargetProbeTests(unittest.TestCase):
         self.front.save(state)
         route = probe.front_route
         self.assertEqual(route(dict(port=443, sni='alpha.example', address='2001:DB8:0::5')), dict(address=B))
-        # An address the front does not hold: the device's SSH address, as before.
-        self.assertEqual(route(dict(port=443, sni='alpha.example', address='198.51.100.7')), dict(address=self.A))
+        # Without one: the device's SSH address, as before.
         self.assertEqual(route(dict(port=443, sni='alpha.example')), dict(address=self.A))
+        # One the front does not hold is refused: the device would dial another place.
+        result = self.store.request(self.request(port=443, address='198.51.100.7'))
+        self.assertEqual(result['code'], 'probe_address_unavailable', result)
+        self.assertEqual((self.api.rows, self.runtime()), ([], []))
+        self.assertIsNone(probe.load(self.store, 'e' * 32))
         for bad in ('host.example', 7, '1.2.3.4.5'):
             with self.subTest(address=bad):
                 self.assertEqual(self.store.request(self.request(port=443, address=bad))['code'], 'probe_invalid')
