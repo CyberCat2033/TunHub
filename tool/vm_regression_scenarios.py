@@ -4018,6 +4018,8 @@ row = vless.locate(api.call('/panel/api/inbounds/list'), {WORKSPACE!r}, {VLESS_R
 field = lambda v: json.loads(v) if isinstance(v, str) else v
 stream = field(row['streamSettings'])
 stream['realitySettings']['serverNames'] = [{sni!r}]
+if isinstance(stream['realitySettings'].get('settings'), dict):
+    stream['realitySettings']['settings']['serverName'] = {sni!r}
 settings = field(row['settings'])
 settings['clients'] = [dict(settings['clients'][0], id=str(uuid.uuid4()), email='external-1', subId='')]
 new = {{k: v for k, v in row.items() if k not in ('id', 'clientStats')}}
@@ -4041,6 +4043,24 @@ import managed_existing
 store = Store(Path('/var/lib/tunhub-runner'))
 spec = json.loads({json.dumps(spec)!r})
 print(json.dumps(managed_existing.adapter('vless').snapshot(store, dict(panelId={PANEL_ID!r}), spec)['fingerprint']))
+store.close()
+""").stdout)
+
+
+def _saved_observed_hash(version, rid, value=None):
+    """The runner's saved observedHash of VLESS ``rid``; with ``value``, writes it (a mutation)."""
+    return json.loads(python(f"""import sys, json
+from pathlib import Path
+sys.path.insert(0, '/usr/local/lib/tunhub-runner/{version}')
+from runner import Store
+store = Store(Path('/var/lib/tunhub-runner'))
+saved = json.loads(store.db.execute('SELECT data FROM vless_resources WHERE id=?', ({rid!r},)).fetchone()['data'])
+if {value!r} is not None:
+    saved['observedHash'] = {value!r}
+    with store.db:
+        store.db.execute('UPDATE vless_resources SET data=? WHERE id=?',
+                         (json.dumps(saved, sort_keys=True, separators=(',', ':')), {rid!r}))
+print(json.dumps(saved.get('observedHash')))
 store.close()
 """).stdout)
 
@@ -4098,12 +4118,20 @@ def tls_front_adopted(ctx, vm, mutation=None):
             ctx.check(active('tunhub-front') and row()[0] == '127.0.0.1', 'adopted_behind_front')
             ctx.check({b['id'] for b in _front(ctx).get('backends', [])} == {FRONT_X, FRONT_V1}, 'adopted_route')
             ctx.check(_front_passes(ctx, meta, [v1], FRONT_V1, 'v1-front'), 'v1_through_front')
+            ctx.check(_front_passes(ctx, meta, [x, v1], FRONT_X, 'x-front'), 'adopted_through_front')
             confirmed('moved_by_vless', [v1])
             gone = dict(v1, enabled=False, deleted=True)
             _vless_job(ctx, meta, [x, gone], 'v1_deleted')
+            stale = _saved_observed_hash(version, FRONT_X)
             _front_apply(ctx, 'removed_a', enabled=False)
+            if mutation == 'stale_adopted_hash':
+                # The removal's refresh of the adopted row's hash skipped: the
+                # saved hash still describes the row behind the front.
+                print('refreshed hash differs:', _saved_observed_hash(version, FRONT_X) != stale, flush=True)
+                _saved_observed_hash(version, FRONT_X, stale)
             ctx.check(not active('tunhub-front') and row() == [FRONT_A, 443], 'adopted_back_on_a')
             confirmed('after_removal_a', [gone])
+            ctx.check(_front_passes(ctx, meta, [x, gone], FRONT_X, 'x-direct-a'), 'adopted_direct_passes_a')
             # (b) A TrustTunnel job taking A:443 moves X behind the front.
             plan = ctx.rpc(dict(version=1, action='tt_plan', id=WORKSPACE, payload=json.dumps(tt_payload)))
             ctx.check(dict(id=FRONT_X, protocol='vless', address=FRONT_A)
@@ -4111,12 +4139,15 @@ def tls_front_adopted(ctx, vm, mutation=None):
             _tt_apply(ctx, tt_payload, 'merged_by_tt')
             ctx.check(active('tunhub-front') and row()[0] == '127.0.0.1', 'adopted_behind_front_by_tt')
             ctx.check(_front_passes(ctx, meta, [], TT_RES_ID, 'tt-front', tt=endpoint), 'tt_through_front')
+            ctx.check(_front_passes(ctx, meta, [x, gone], FRONT_X, 'x-front-tt', tt=endpoint),
+                      'adopted_through_front_by_tt')
             confirmed('moved_by_tt', [gone])
             _protocol_remove(ctx, 'trusttunnel', 'tt_removed')
             ctx.check([b['id'] for b in _front(ctx).get('backends', [])] == [FRONT_X], 'adopted_alone')
             _front_apply(ctx, 'removed_b', enabled=False)
             ctx.check(not active('tunhub-front') and row() == [FRONT_A, 443], 'adopted_back_on_a_again')
             confirmed('after_removal_b', [gone])
+            ctx.check(_front_passes(ctx, meta, [x, gone], FRONT_X, 'x-direct-b'), 'adopted_direct_passes_b')
     finally:
         for proc in tunnels:
             proc.terminate()
@@ -4180,6 +4211,8 @@ def tls_front_wildcard(ctx, vm, mutation=None):
             print('cancel at', seen, '->', job['status'], 'checkpoint', job.get('checkpoint'), lib.codes(job)[-4:],
                   flush=True)
             ctx.check(job['status'] == 'cancelled' and 'front_applying' in lib.codes(job), 'removal_cancelled_mid_way')
+            if mutation == 'front_down_after_cancel':
+                remote('systemctl stop tunhub-front')  # The cancel did not bring the front back.
             state = _front(ctx)
             ctx.check(active('tunhub-front') and not state.get('drift') and row(FRONT_W) == before['row'],
                       'cancel_restores_front_and_wildcard')
@@ -4254,7 +4287,8 @@ def tls_front_drift(ctx, vm, mutation=None):
             _front_apply(ctx, 'unchanged', _front_groups(ctx), acme=_front(ctx).get('acmePort', 0))
             state = _front(ctx)
             ctx.check(state.get('issues') == [] and not state.get('drift'), 'unchanged_apply_no_issues')
-            remote("sed -i '1i # hand edit' /etc/tunhub-front/haproxy.cfg")
+            if mutation != 'skip_hand_edit':
+                remote("sed -i '1i # hand edit' /etc/tunhub-front/haproxy.cfg")
             _, after = repair('config', ['config'])
             ctx.check(remote("grep -c '# hand edit' /etc/tunhub-front/haproxy.cfg", check=False).stdout.strip() == b'0',
                       'config_rewritten')
@@ -4349,9 +4383,12 @@ SCENARIOS = {
     'tls_front_probe': dict(run=tls_front_probe, timeout=2400, mutations={}),
     'tls_front_remove': dict(run=tls_front_remove, timeout=3000,
                              mutations={'keep_front_on_removal': 'front_stopped_and_removed'}),
-    'tls_front_adopted': dict(run=tls_front_adopted, timeout=2400, mutations={}),
-    'tls_front_wildcard': dict(run=tls_front_wildcard, timeout=2400, mutations={}),
-    'tls_front_drift': dict(run=tls_front_drift, timeout=2400, mutations={}),
+    'tls_front_adopted': dict(run=tls_front_adopted, timeout=2400,
+                              mutations={'stale_adopted_hash': 'after_removal_a_confirmed'}),
+    'tls_front_wildcard': dict(run=tls_front_wildcard, timeout=2400,
+                               mutations={'front_down_after_cancel': 'cancel_restores_front_and_wildcard'}),
+    'tls_front_drift': dict(run=tls_front_drift, timeout=2400,
+                            mutations={'skip_hand_edit': 'config_reported'}),
     # Measurement only (--only xray_cold_start), not part of the default order.
     'xray_cold_start': dict(run=xray_cold_start, timeout=1500, mutations={}),
 }
