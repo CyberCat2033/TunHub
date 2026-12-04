@@ -1105,6 +1105,40 @@ void main() {
       expect(find.textContaining('server check is unavailable'), findsNothing);
     });
 
+    testWidgets('a form address the shared port does not hold is stated', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1000, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final c = controller(
+        World(),
+        Settings(),
+        connect: (_, _, _, _) async => ConnectionCheck(
+          status: ConnectionCheckStatus.notTested,
+          code: 'probe_address_unavailable',
+          at: now,
+        ),
+      );
+      await tester.runAsync(
+        () => c.start(RealitySearchPlan.neighbors('8.8.8.37')),
+      );
+      controllerNow = now.add(realitySearchCooldown);
+      await open(tester, c);
+      final connect = find.byKey(
+        const ValueKey('reality-connect-8.8.8.10|443|alpha.example'),
+      );
+      await tester.scrollUntilVisible(
+        connect,
+        100,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.tap(connect);
+      await tester.pumpAndSettle();
+      final l = lookupAppLocalizations(const Locale('en'));
+      expect(find.text(l.connectionAddressUnavailable), findsOneWidget);
+    });
+
     testWidgets('the connection is checked from the details', (tester) async {
       tester.view.physicalSize = const Size(1000, 900);
       tester.view.devicePixelRatio = 1;
