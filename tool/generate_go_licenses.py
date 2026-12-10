@@ -49,9 +49,12 @@ def go(args, env=None):
     return result.stdout.decode('utf-8')
 
 
-def linked_modules():
+def linked_modules(targets=TARGETS):
+    """{module path: (source path, version, directory)} linked into [targets];
+    `go list -deps` downloads what the module cache lacks, so every module has
+    its directory."""
     modules = {}
-    for goos, goarch, cgo, package in TARGETS:
+    for goos, goarch, cgo, package in targets:
         env = dict(os.environ, GOOS=goos, GOARCH=goarch, CGO_ENABLED=cgo,
                    GOFLAGS='-mod=readonly', GOTOOLCHAIN='local')
         out = go(['list', '-deps', '-tags', TAGS, '-json=Module', package], env)
@@ -75,9 +78,13 @@ def _objects(text):
         yield value
 
 
+def license_files(directory):
+    return [Path(directory) / n for n in sorted(os.listdir(directory))
+            if LICENSE_FILE.match(n) and (Path(directory) / n).is_file()]
+
+
 def license_text(directory):
-    names = sorted(n for n in os.listdir(directory) if LICENSE_FILE.match(n) and (Path(directory) / n).is_file())
-    parts = [(Path(directory) / n).read_text(encoding='utf-8', errors='replace').strip() for n in names]
+    parts = [path.read_text(encoding='utf-8', errors='replace').strip() for path in license_files(directory)]
     return '\n\n'.join(p for p in parts if p)
 
 

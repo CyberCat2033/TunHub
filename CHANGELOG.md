@@ -27,6 +27,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- The license notices shipped beside the Mihomo core (`data/mihomo/notices` on desktop, the app's assets on Android) now hold each linked Go module's own license. Release builds put the GPL text of TunHub's wrapper there for every module, an MIT one included; the licenses page in the app was correct.
 - TrustTunnel with a certificate from your own CA no longer fails right after restart on servers with Python 3.13+ (Ubuntu 26.04): the check after restart no longer demands extensions such a CA may lack and that the certificate import does not require (runner v118).
 - “Check all” checked only the first connection: the others were refused while it ran and were left without a result. Connections are now checked one after another, so a server never gets several checks at once.
 - When the 100 KB transfer of a connection check was cut and the UDP check did not answer either, the details showed the code `udp` at the transfer step; they now show `transfer`.

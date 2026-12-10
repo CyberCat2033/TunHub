@@ -5,34 +5,39 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+
+import generate_go_licenses as go_licenses  # tool/ is the script's directory
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / 'native/mihomo'
 VERSION = '1.19.34'
 REVISION = '0455d0d28c4526937380505153e65a843d8612e8'
 
-def notices(destination):
-    destination.mkdir(parents=True, exist_ok=True)
-    raw = subprocess.check_output(['go', 'list', '-m', '-json', 'all'], cwd=SOURCE, text=True)
-    decoder, offset, records = json.JSONDecoder(), 0, []
-    while offset < len(raw):
-        while offset < len(raw) and raw[offset].isspace(): offset += 1
-        if offset == len(raw): break
-        module, end = decoder.raw_decode(raw, offset); offset = end
-        resolved = module.get('Replace', module)
-        directory = Path(resolved.get('Dir', SOURCE))
-        name = module['Path']
-        licenses = []
-        for entry in sorted(directory.iterdir()) if directory.exists() else []:
-            if entry.is_file() and entry.name.upper().startswith(('LICENSE', 'COPYING', 'NOTICE')):
-                target = name.replace('/', '_') + '_' + entry.name
-                (destination / target).write_bytes(entry.read_bytes())
-                licenses.append(target)
-        records.append({'module': name, 'version': module.get('Version'),
-                        'replacement': module.get('Replace', {}).get('Path'), 'licenses': licenses})
+def notices(destination, target):
+    """License files of the Go modules linked into [target] (GOOS, GOARCH,
+    CGO_ENABLED, package), chosen as in tool/generate_go_licenses.py."""
+    shutil.rmtree(str(destination), ignore_errors=True)
+    destination.mkdir(parents=True)
+    records, missing = [], []
+    for path, (source, version, directory) in sorted(go_licenses.linked_modules([target]).items()):
+        override = go_licenses.OVERRIDES.get(path)
+        files = [('LICENSE', override)] if override else [(f.name, f) for f in go_licenses.license_files(directory)]
+        if not files:
+            missing.append(path)
+            continue
+        names = []
+        for name, file in files:
+            names.append(path.replace('/', '_') + '_' + name)
+            (destination / names[-1]).write_bytes(file.read_bytes())
+        records.append({'module': path, 'version': version,
+                        'replacement': source if source != path else None, 'licenses': names})
+    if missing:
+        raise SystemExit('no license file in: %s' % ', '.join(missing))
     (destination / 'modules.json').write_text(json.dumps(records, indent=2) + '\n')
     (destination / 'SOURCE.md').write_bytes((SOURCE / 'README.md').read_bytes())
+    (destination / 'LICENSE').write_bytes((SOURCE / 'LICENSE').read_bytes())  # the wrapper's, named in SOURCE.md
 
 
 def build(target, output, abi=None, ndk=None):
@@ -53,13 +58,14 @@ def build(target, output, abi=None, ndk=None):
     else:
         env.update(GOOS=target, GOARCH='amd64', CGO_ENABLED='0')
         args += ['./cmd/worker']
+    linked = (env['GOOS'], env['GOARCH'], env['CGO_ENABLED'], args[-1])
     version = subprocess.check_output(['go', 'version'], text=True).strip()
     inputs = hashlib.sha256()
     for path in sorted(SOURCE.rglob('*')):
         if path.is_file(): inputs.update(str(path.relative_to(SOURCE)).encode()); inputs.update(path.read_bytes())
     inputs.update(Path(__file__).read_bytes())
     inputs.update(f'{version}|{compiler}|{target}|{abi}'.encode())
-    notices(output.parent / "notices")
+    notices(output.parent / "notices", linked)
     stamp = output.with_suffix(output.suffix + '.json')
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists() and stamp.exists():
