@@ -10,6 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'server/runner'))
 import front
+import vless
 import vless_front
 from test_front import A, B, C, System
 from test_vless import Api, VlessCase, spec
@@ -66,6 +67,9 @@ class FrontVlessCase(VlessCase):
             p = patch.object(front, name, value)
             p.start()
             self.patches.append(p)
+        vp = patch.object(vless, 'port_available', self.system.available)
+        vp.start()
+        self.patches.append(vp)
 
     def payload(self, *resources, confirm=None):
         p = dict(version=1, workspaceId='a' * 32, panelId='b' * 32, resources=list(resources),

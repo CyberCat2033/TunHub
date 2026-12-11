@@ -382,10 +382,6 @@ class FrontRemovalTests(FrontTtCase):
 
     def test_a_direct_holder_moving_onto_a_shared_address_asks_for_the_front(self):
         # V1 holds B:443 directly; its form moves it to A:443, held by TT.
-        import vless
-        p = patch.object(vless, 'port_available', self.system.available)
-        p.start()
-        self.patches.append(p)
         self.tt_apply(self.tt_payload(endpoint(T1, A)), 1)
         self.apply(self.payload(resource(V1, B, 'v1.example')), 2)
         shown = self.preview(self.payload(resource(V1, A, 'v1.example'), confirm=False))['front']
