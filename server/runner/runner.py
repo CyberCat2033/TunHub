@@ -1595,7 +1595,10 @@ def daemon(directory=STATE):
             health_store = Store(directory)
             try:
                 while not heartbeat_stop.wait(HEARTBEAT_INTERVAL):
-                    health_store.heartbeat()
+                    try:
+                        health_store.heartbeat()
+                    except sqlite3.Error as error:
+                        sys.stderr.write(f'[runner] heartbeat skipped: {type(error).__name__}\n')
             finally:
                 health_store.close()
         heartbeat_thread = threading.Thread(target=heartbeat_loop, daemon=True)

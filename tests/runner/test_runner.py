@@ -816,6 +816,71 @@ class RunnerCoreTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), source.read_bytes())
         self.assertEqual([p.name for p in self.directory.iterdir() if p.name.endswith('.tunhub-tmp')], [])
 
+    def test_heartbeat_loop_survives_temporary_sqlite_error(self):
+        import io
+        import signal
+        import threading
+        import runner
+        import component_upgrade
+        import ssh_guard
+        import tls_search
+        import traffic
+
+        self.store.close()
+        calls = []
+        recovered = threading.Event()
+        handlers = {}
+        real_heartbeat = Store.heartbeat
+        real_close = Store.close
+        closes = []
+
+        def fake_heartbeat(store_self):
+            calls.append(time.time())
+            if len(calls) == 2:
+                raise sqlite3.OperationalError('database is locked')
+            real_heartbeat(store_self)
+            if len(calls) >= 3:
+                recovered.set()
+
+        def fake_close(store_self):
+            closes.append(store_self)
+            real_close(store_self)
+
+        def fake_signal(sig, handler):
+            handlers[sig] = handler
+
+        def fake_tick(_store_self):
+            if recovered.wait(timeout=2):
+                handlers[signal.SIGTERM](signal.SIGTERM, None)
+            else:
+                handlers[signal.SIGTERM](signal.SIGTERM, None)
+            return 0.01
+
+        stderr = io.StringIO()
+        with patch.object(runner, 'HEARTBEAT_INTERVAL', 0.01), \
+             patch.object(Store, 'heartbeat', fake_heartbeat), \
+             patch.object(Store, 'close', fake_close), \
+             patch.object(Store, 'tick', fake_tick), \
+             patch.object(runner, 'sweep_disk', lambda _s: None), \
+             patch.object(runner, 'sweep_front', lambda: None), \
+             patch.object(component_upgrade, 'recover_deadmen', lambda _s: None), \
+             patch.object(tls_search, 'serve', lambda stop: stop.wait()), \
+             patch.object(traffic, 'safe_migrate', lambda _s: None), \
+             patch.object(traffic, 'safe_sample', lambda _s: None), \
+             patch.object(ssh_guard, 'maintain', lambda _s: None), \
+             patch.object(signal, 'signal', fake_signal), \
+             patch.object(sys, 'stderr', stderr):
+            runner.daemon(self.directory)
+
+        self.assertTrue(recovered.is_set())
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertEqual(len(closes), 2)
+        self.assertIn('[runner] heartbeat skipped: OperationalError', stderr.getvalue())
+        self.store = Store(self.directory)
+        row = self.store.db.execute('SELECT heartbeat FROM health WHERE id=1').fetchone()
+        self.assertIsNotNone(row)
+        self.assertGreaterEqual(row[0], calls[2] - 0.1)
+
 
 if __name__ == '__main__':
     unittest.main()
