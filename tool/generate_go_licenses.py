@@ -38,9 +38,9 @@ OVERRIDES = {
 LICENSE_FILE = re.compile(r'^(LICEN[CS]E|COPYING|NOTICE|PATENTS)([._-].*)?$', re.IGNORECASE)
 
 
-def go(args, env=None):
+def go(args, env=None, executable='go'):
     result = subprocess.run(
-        ['go'] + args, cwd=str(MODULE), env=env, stdout=subprocess.PIPE,
+        [executable] + args, cwd=str(MODULE), env=env, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, timeout=600, check=False,
     )
     if result.returncode != 0:
@@ -49,7 +49,7 @@ def go(args, env=None):
     return result.stdout.decode('utf-8')
 
 
-def linked_modules(targets=TARGETS):
+def linked_modules(targets=TARGETS, go_bin='go', goroot=None):
     """{module path: (source path, version, directory)} linked into [targets];
     `go list -deps` downloads what the module cache lacks, so every module has
     its directory."""
@@ -57,7 +57,9 @@ def linked_modules(targets=TARGETS):
     for goos, goarch, cgo, package in targets:
         env = dict(os.environ, GOOS=goos, GOARCH=goarch, CGO_ENABLED=cgo,
                    GOFLAGS='-mod=readonly', GOTOOLCHAIN='local')
-        out = go(['list', '-deps', '-tags', TAGS, '-json=Module', package], env)
+        if goroot:
+            env['GOROOT'] = goroot
+        out = go(['list', '-deps', '-tags', TAGS, '-json=Module', package], env, go_bin)
         for item in _objects(out):
             module = item.get('Module')
             if not module or module.get('Main'):
@@ -79,13 +81,55 @@ def _objects(text):
 
 
 def license_files(directory):
-    return [Path(directory) / n for n in sorted(os.listdir(directory))
-            if LICENSE_FILE.match(n) and (Path(directory) / n).is_file()]
+    root = Path(directory)
+    if not root.is_dir():
+        return []
+    return [root / n for n in sorted(os.listdir(root))
+            if LICENSE_FILE.match(n) and (root / n).is_file()]
 
 
 def license_text(directory):
     parts = [path.read_text(encoding='utf-8', errors='replace').strip() for path in license_files(directory)]
     return '\n\n'.join(p for p in parts if p)
+
+
+def pinned_go_version():
+    for relative, pattern in (
+        ('.github/workflows/build.yml', r"^\s*GO_VERSION:\s*['\"]([^'\"]+)['\"]"),
+        ('.github/workflows/checks.yml', r"^\s*go-version:\s*['\"]([^'\"]+)['\"]"),
+    ):
+        path = ROOT / relative
+        if path.is_file():
+            match = re.search(pattern, path.read_text(encoding='utf-8'), re.M)
+            if match:
+                return match.group(1)
+    raise SystemExit('cannot determine pinned Go version from .github/workflows/')
+
+
+def resolve_toolchain():
+    """Return (goroot, go_bin, stdlib_license), falling back to the pinned
+    upstream Go toolchain when a distro Go package strips LICENSE from GOROOT."""
+    local_env = dict(os.environ, GOTOOLCHAIN='local')
+    info = json.loads(go(['env', '-json', 'GOROOT', 'GOMODCACHE', 'GOHOSTOS', 'GOHOSTARCH'], local_env))
+    goroot = info['GOROOT']
+    stdlib = license_text(goroot)
+    if stdlib:
+        return goroot, 'go', stdlib
+    version = pinned_go_version()
+    go_exe = 'go.exe' if info['GOHOSTOS'] == 'windows' else 'go'
+    cached = Path(info['GOMODCACHE']) / 'golang.org' / (
+        'toolchain@v0.0.1-go%s.%s-%s' % (version, info['GOHOSTOS'], info['GOHOSTARCH'])
+    )
+    if cached.is_dir() and (cached / 'bin' / go_exe).is_file():
+        stdlib = license_text(cached)
+        if stdlib:
+            return str(cached), str(cached / 'bin' / go_exe), stdlib
+    goroot = go(['env', 'GOROOT'], dict(os.environ, GOTOOLCHAIN='go' + version)).strip()
+    stdlib = license_text(goroot)
+    if not stdlib:
+        raise SystemExit('no license file in GOROOT %s' % goroot)
+    candidate = Path(goroot) / 'bin' / go_exe
+    return goroot, str(candidate) if candidate.is_file() else 'go', stdlib
 
 
 def build():
@@ -96,14 +140,9 @@ def build():
             texts.append(text)
         entries.append({'module': name, 'version': version, 'text': texts.index(text)})
 
-    goroot = go(['env', 'GOROOT'], dict(os.environ, GOTOOLCHAIN='local')).strip()
-    stdlib = license_text(goroot)
-    if not stdlib:
-        # Distro Go packages move LICENSE out of GOROOT; use the pinned upstream toolchain.
-        raise SystemExit('no license file in GOROOT %s: run with the pinned upstream Go '
-                         '(GOTOOLCHAIN=go<version> go env GOROOT)' % goroot)
+    goroot, go_bin, stdlib = resolve_toolchain()
     add('Go standard library', '', stdlib)
-    for path, (source, version, directory) in sorted(linked_modules().items()):
+    for path, (source, version, directory) in sorted(linked_modules(go_bin=go_bin, goroot=goroot).items()):
         override = OVERRIDES.get(path)
         text = override.read_text(encoding='utf-8').strip() if override else license_text(directory)
         if not text:
