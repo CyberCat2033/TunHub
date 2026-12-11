@@ -454,7 +454,9 @@ def apply_policy(job_id, info, final):
             writes.append((entry, render_config(entry, ports, final and info['disable_root'])))
         elif entry['path'] == str(SOCKET_CONFIG) and info['socket_activation']:
             hosts = sorted({split_address(v)[0] for v in info['listeners']})
-            text = '[Socket]\nListenStream=\n' + ''.join(f'ListenStream={h}:{p}\n' for h in hosts for p in ports)
+            text = '[Socket]\nListenStream=\n' + ''.join(
+                f'ListenStream={p}\n' if h == '*' else f'ListenStream={h}:{p}\n'
+                for h in hosts for p in ports)
             writes.append((entry, text.encode()))
     # Journal the exact allowed post-images before each atomic write/crash.
     for entry, data in writes:

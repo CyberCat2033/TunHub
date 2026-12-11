@@ -9,6 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'server/runner'))
 import front
 import runner_inspect
+import tt_certificates
 from contract import SCHEMA, validate_request
 from runner import Store
 
@@ -128,7 +129,9 @@ class FrontTestCase(unittest.TestCase):
         self.store = Store(self.root / 'state')
         self.system = System()
         self.found = [A, B, C]
+        self.renewals = []
         self.stack = []
+        self.mock(tt_certificates, 'renewal_routes', self.renewals.append)
         etc = self.root / 'etc'
         for name, value in (('ROOT', etc), ('CONFIG', etc / 'haproxy.cfg'), ('MAPS', etc / 'maps'),
                             ('STUB', etc / 'stub.http'), ('UNIT', self.root / 'unit' / front.UNIT_NAME),
@@ -428,6 +431,31 @@ class JobTests(FrontTestCase):
         self.assertFalse(self.system.active or self.system.bound)
         self.assertEqual(self.plan(payload(enabled=False))['code'], 'front_missing')
         self.assertIn(('disable', '--now', front.UNIT_NAME), self.system.calls)
+
+    def test_remove_empty_front_resets_renewal_routes(self):
+        self.apply('a', payload([(A, None, [])], acme=20080))
+        self.renewals.clear()
+        self.apply('b', payload(enabled=False))
+        self.assertFalse(front.ROOT.exists() or front.UNIT.exists() or front.STATE.exists())
+        self.assertFalse(self.system.active or self.system.bound)
+        self.assertTrue(self.renewals)
+        self.assertEqual(self.renewals[-1], None)
+
+    def test_rollback_remove_empty_front_restores_renewal_routes(self):
+        self.apply('a', payload([(A, None, [])], acme=20080))
+        before = self.files()
+        self.renewals.clear()
+        req = self.submit('b', payload(enabled=False))
+        for _ in range(4):
+            self.store.tick()  # Through checkpoint 3: front removed and renewal routes reset.
+        self.assertFalse(self.system.active)
+        self.assertEqual(self.renewals, [None])
+        self.assertEqual(self.store.request(dict(version=1, action='cancel', id=req['id']))['code'], 'ok')
+        job = self.finish(req)
+        self.assertEqual(job['status'], 'cancelled')
+        self.assertTrue(self.system.active)
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.renewals[-1], 20080)
 
     def test_runtime_route_without_reload_survives_a_reapply_and_expires(self):
         self.apply('a', TWO_GROUPS)

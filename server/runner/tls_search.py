@@ -226,19 +226,24 @@ def _round(targets, settings, resolve):
     """Probes ``targets`` at once (at most the concurrency), in order."""
     out = [None] * len(targets)
 
+    def _unreachable(target):
+        return dict(target, reach='unreachable', tls='', tcpMs=0, tlsMs=0, version='', alpn='',
+                    group='', dns='unresolved' if resolve and target['sni'] else '')
+
     def work(i):
         try:
             out[i] = probe(targets[i], settings['connectMs'], settings['handshakeMs'], resolve)
         except Exception:
-            out[i] = dict(targets[i], reach='unreachable', tls='', tcpMs=0, tlsMs=0, version='', alpn='',
-                          group='', dns='unresolved' if resolve and targets[i]['sni'] else '')
+            out[i] = _unreachable(targets[i])
+
     threads = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(len(targets))]
     for t in threads:
         t.start()
     limit = (settings['connectMs'] + settings['handshakeMs']) / 1000 + 4
+    deadline = time.monotonic() + limit
     for t in threads:
-        t.join(limit)
-    return [p for p in out if p is not None]
+        t.join(max(0.0, deadline - time.monotonic()))
+    return [out[i] if out[i] is not None else _unreachable(targets[i]) for i in range(len(targets))]
 
 
 def candidates(cert):

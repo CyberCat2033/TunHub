@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -57,6 +58,35 @@ class Pairs(unittest.TestCase):
         self.assertTrue(tls_search.passes_gates(probe('8.8.8.8', 'a.example', group='')))
         for bad in (dict(alpn=''), dict(group='CurveP256'), dict(verify='name_mismatch'), dict(version='1.2')):
             self.assertFalse(tls_search.passes_gates(probe('8.8.8.8', 'a.example', **bad)), bad)
+
+
+class Round(unittest.TestCase):
+    def test_hanging_probes_share_one_round_deadline_and_preserve_targets(self):
+        release = threading.Event()
+        targets = [
+            dict(ip='8.8.8.8', port=443, sni='a.example'),
+            dict(ip='8.8.4.4', port=443, sni=''),
+            dict(ip='1.1.1.1', port=443, sni='b.example'),
+        ]
+        settings = dict(connectMs=100, handshakeMs=100)
+        limit = (settings['connectMs'] + settings['handshakeMs']) / 1000 + 4
+
+        def hang(*_args):
+            release.wait(limit * 4)
+            return probe('8.8.8.8')
+
+        started = time.monotonic()
+        try:
+            with patch.object(tls_search, 'probe', side_effect=hang):
+                results = tls_search._round(targets, settings, True)
+        finally:
+            release.set()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, limit * 2)
+        self.assertEqual(len(results), len(targets))
+        self.assertEqual([r['ip'] for r in results], [t['ip'] for t in targets])
+        self.assertTrue(all(r['reach'] == 'unreachable' for r in results))
+        self.assertEqual([r['dns'] for r in results], ['unresolved', '', 'unresolved'])
 
 
 class Search(unittest.TestCase):

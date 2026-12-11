@@ -134,9 +134,9 @@ WORK_EXPIRED = 'expired'
 RESUME_SECONDS = 7 * 86400  # A failed install keeps its downloads for a resume this long.
 SWEEP_INTERVAL = 900
 FRONT_SWEEP_INTERVAL = 30
-# Jobs that run apt-get themselves (tt_certificate installs certbot,
-# front_apply haproxy).
-GUARD_APT_KINDS = ('apt_update', 'apt_upgrade', 'tt_certificate', 'front_apply')
+# Jobs that run apt-get themselves (tt_certificate installs certbot;
+# front_apply, vless_apply and tt_apply install haproxy via front_join).
+GUARD_APT_KINDS = ('apt_update', 'apt_upgrade', 'tt_certificate', 'front_apply', 'vless_apply', 'tt_apply')
 TABLES = (
     'CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, request TEXT NOT NULL, status TEXT NOT NULL, checkpoint INTEGER NOT NULL, sequence INTEGER NOT NULL, cancel INTEGER NOT NULL, created REAL NOT NULL)',
     'CREATE TABLE IF NOT EXISTS events (id TEXT NOT NULL, sequence INTEGER NOT NULL, event TEXT NOT NULL, PRIMARY KEY(id,sequence))',
@@ -499,7 +499,8 @@ def worker_running(directory):
     Probing with flock() itself could make a daemon that starts at that very
     moment fail its non-blocking lock and exit."""
     try:
-        inode = os.stat(str(Path(directory) / 'worker.lock')).st_ino
+        st = os.stat(str(Path(directory) / 'worker.lock'))
+        major, minor, inode = os.major(st.st_dev), os.minor(st.st_dev), st.st_ino
     except FileNotFoundError:
         return False
     try:
@@ -511,7 +512,11 @@ def worker_running(directory):
                 for field in fields:
                     parts = field.split(':')
                     if len(parts) == 3 and parts[2].isdigit() and int(parts[2]) == inode:
-                        return True
+                        try:
+                            if int(parts[0], 16) == major and int(parts[1], 16) == minor:
+                                return True
+                        except ValueError:
+                            pass
     except OSError:
         return True  # Unknown: never settle jobs a live worker may own.
     return False

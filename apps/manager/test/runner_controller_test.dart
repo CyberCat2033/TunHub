@@ -936,6 +936,113 @@ void main() {
       }
     }
   });
+
+  testWidgets(
+    'disposing while installOrUpdate waits in _turn cancels timer without error',
+    (tester) async {
+      final controller = create();
+      remote.installed = true;
+      controller.jobs = [
+        runnerJob('1' * 32, kind: 'diagnostic', status: 'running'),
+      ];
+      expect(controller.canRequestAction, isFalse);
+
+      var completed = false;
+      final future = controller
+          .installOrUpdate('trusttunnel')
+          .whenComplete(() => completed = true);
+      await tester.pump();
+      expect(completed, isFalse);
+      expect(controller.queuedInstalls, contains('trusttunnel'));
+
+      controller.dispose();
+      await tester.pump();
+      await future;
+      expect(completed, isTrue);
+      await tester.pump(const Duration(seconds: 5));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'disposing while _prepareRelease waits cancels timer without error',
+    (tester) async {
+      final prepareRemote = _PrepareTransport(store);
+      remote = prepareRemote;
+      final controller = create();
+
+      var completed = false;
+      final future = controller
+          .installComponent('trusttunnel')
+          .whenComplete(() => completed = true);
+      await prepareRemote.prepareSubmitted.future;
+      await tester.pump();
+      expect(completed, isFalse);
+      expect(controller.selected?.kind, 'component_prepare');
+
+      controller.dispose();
+      await tester.pump();
+      await future;
+      expect(completed, isTrue);
+      expect(tester.takeException(), isNull);
+    },
+  );
+}
+
+class _PrepareTransport extends FakeRunnerTransport {
+  _PrepareTransport(super.store) {
+    installed = true;
+    panelState = 'update';
+    componentUpgradePlanData = {
+      'component': 'trusttunnel',
+      'installed': true,
+      'source': 'native',
+      'currentVersion': '1.0.0',
+      'candidateVersion': '1.1.0',
+      'binaryPath': '/usr/local/bin/trusttunnel',
+      'configPath': '/etc/trusttunnel/config.toml',
+      'units': ['trusttunnel.service'],
+      'upgradable': true,
+      'arch': 'x86_64',
+      'fingerprint': 'c' * 64,
+      'ready': true,
+      'deviceChecks': {
+        'resources': [
+          {'id': 'r1'},
+        ],
+      },
+    };
+  }
+
+  final prepareSubmitted = Completer<void>();
+
+  @override
+  Future<RunnerResponse> request(
+    RunnerRequest request,
+    CancellationToken cancellation, {
+    String? sudoPassword,
+  }) async {
+    if (request.json['action'] == 'submit' &&
+        request.json['kind'] == 'component_prepare') {
+      requests.add(request);
+      job = runnerJob(
+        request.id!,
+        kind: 'component_prepare',
+        count: 3,
+        interval: 1,
+        status: 'running',
+        progress: 1,
+      );
+      if (!prepareSubmitted.isCompleted) prepareSubmitted.complete();
+      return RunnerResponse.fromJson({
+        'version': 1,
+        'code': 'ok',
+        'alive': true,
+        'jobs': [job!.toJson()],
+      });
+    }
+    return super.request(request, cancellation, sudoPassword: sudoPassword);
+  }
 }
 
 class _PlanTransport extends FakeRunnerTransport {

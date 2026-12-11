@@ -172,6 +172,23 @@ void main() {
       expect(flow.stage, isNot(SshHardenStage.done));
     },
   );
+  test(
+    'failed confirm sets aborting when server starts asynchronous rollback',
+    () async {
+      await flow.retry();
+      session.failFinalTest = true;
+      session.pendingAbort = true;
+      await flow.confirm();
+      expect(flow.stage, SshHardenStage.aborting);
+      expect(flow.errorCode, isNull);
+      expect(session.current.hardenRecovery, isNotNull);
+      session.remotePhase = 'rolled_back';
+      await flow.poll();
+      expect(flow.stage, SshHardenStage.aborted);
+      expect(session.current.hardenRecovery, isNull);
+      expect(session.opened.last.username, 'root');
+    },
+  );
   test('vault failure prevents commit', () async {
     await flow.retry();
     session.failSave = true;

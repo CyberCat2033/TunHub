@@ -272,6 +272,7 @@ class RunnerController extends ChangeNotifier {
   /// at [deadline]. Job status arrives by polling; a timer also looks, so a
   /// missed notification cannot strand the queue.
   Future<void> _turn(String component, DateTime deadline) async {
+    if (_disposed) return;
     final turn = Completer<void>();
     void check() {
       if (_disposed ||
@@ -283,12 +284,19 @@ class RunnerController extends ChangeNotifier {
 
     addListener(check);
     final ticker = Timer.periodic(const Duration(seconds: 2), (_) => check());
+    void onDispose() {
+      ticker.cancel();
+      if (!turn.isCompleted) turn.complete();
+    }
+
+    _disposeHooks.add(onDispose);
     try {
       check();
       await turn.future;
     } finally {
+      _disposeHooks.remove(onDispose);
       ticker.cancel();
-      removeListener(check);
+      if (!_disposed) removeListener(check);
     }
   }
 
@@ -359,6 +367,7 @@ class RunnerController extends ChangeNotifier {
   Timer? _timer;
   CancellationToken? _token;
   bool _disposed = false;
+  final _disposeHooks = <VoidCallback>{};
   bool _loaded = false;
   String? _identity;
   String? _journalSource;
@@ -2816,7 +2825,7 @@ class RunnerController extends ChangeNotifier {
       id = jobId;
       await _submit(remote, token);
     });
-    if (id == null || selected?.id != id) return false;
+    if (_disposed || id == null || selected?.id != id) return false;
     // The background poll reads the job; Stop cancels it on the server.
     final done = Completer<void>();
     void check() {
@@ -2830,14 +2839,21 @@ class RunnerController extends ChangeNotifier {
     final limit = Timer(prepareWait, () {
       if (!done.isCompleted) done.complete();
     });
+    void onDispose() {
+      limit.cancel();
+      if (!done.isCompleted) done.complete();
+    }
+
+    _disposeHooks.add(onDispose);
     try {
       check();
       await done.future;
     } finally {
+      _disposeHooks.remove(onDispose);
       limit.cancel();
-      removeListener(check);
+      if (!_disposed) removeListener(check);
     }
-    return selected?.id == id && selected?.status == 'succeeded';
+    return !_disposed && selected?.id == id && selected?.status == 'succeeded';
   }
 
   /// Job kinds of a TrustTunnel or AmneziaWG install: the install and the
@@ -3723,6 +3739,10 @@ class RunnerController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    for (final hook in List.of(_disposeHooks)) {
+      hook();
+    }
+    _disposeHooks.clear();
     _completeSettled();
     _timer?.cancel();
     _token?.cancel();

@@ -35,6 +35,35 @@ def _records(paths):
             yield data
 
 
+def worker_running(directory):
+    """Whether some process holds the worker flock, read from /proc/locks."""
+    try:
+        st = os.stat(str(Path(directory) / 'worker.lock'))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    major, minor, inode = os.major(st.st_dev), os.minor(st.st_dev), st.st_ino
+    try:
+        with open('/proc/locks') as stream:
+            for line in stream:
+                fields = line.split()
+                if 'FLOCK' not in fields or '->' in fields:
+                    continue
+                for field in fields:
+                    parts = field.split(':')
+                    if len(parts) != 3 or not parts[2].isdigit():
+                        continue
+                    try:
+                        if int(parts[0], 16) == major and int(parts[1], 16) == minor and int(parts[2]) == inode:
+                            return True
+                    except ValueError:
+                        continue
+    except OSError:
+        return True  # Unknown: never settle jobs a live worker may own.
+    return False
+
+
 def transactions_busy(state, now):
     """An Xray replacement or a temporary probe access is in progress.
 
@@ -73,12 +102,15 @@ def install_runner(request):
             raise ValueError('incompatible')
         changing = before['release'] != release or before['state'] == 'partial'
         state = Path('/var/lib/tunhub-runner')
+        if changing and transactions_busy(state, time.time()):
+            raise ValueError('busy')
         alive = False
         if changing and (state / 'jobs.sqlite').exists():
             db = sqlite3.connect('file:' + str(state / 'jobs.sqlite') + '?mode=ro', uri=True)
             try:
                 health_row = db.execute("SELECT heartbeat FROM health WHERE id=1").fetchone()
-                alive = health_row is not None and 0 <= (time.time() - health_row[0]) < 30
+                heartbeat_fresh = health_row is not None and 0 <= (time.time() - health_row[0]) < 30
+                alive = heartbeat_fresh or worker_running(state)
                 if alive and db.execute("SELECT 1 FROM jobs WHERE status='running' AND cancel=0").fetchone():
                     raise ValueError('busy')
             finally:
@@ -96,10 +128,9 @@ def install_runner(request):
                             rw_db.execute("UPDATE jobs SET status='cancelled' WHERE id=?", (row['id'],))
             finally:
                 rw_db.close()
-        if changing and alive and transactions_busy(state, time.time()):
-            raise ValueError('busy')
-        if not (BASE / RUNNER_VERSION).exists():
-            temp = Path(tempfile.mkdtemp(prefix='.tunhub-', dir='/usr/local/lib'))
+        created_version = not (BASE / RUNNER_VERSION).exists()
+        if created_version:
+            temp = Path(tempfile.mkdtemp(prefix='.tunhub-', dir=str(BASE.parent)))
             try:
                 temp.chmod(0o755)
                 version = temp / RUNNER_VERSION
@@ -112,6 +143,15 @@ def install_runner(request):
                     path.chmod(0o644)
                 (version / 'manifest.json').write_text(json.dumps(dict(release=release, hashes=hashes), sort_keys=True))
                 (version / 'manifest.json').chmod(0o644)
+                # Validate syntax and bytecode generation before publishing into BASE.
+                for name in PROGRAMS:
+                    if name.endswith('.py'):
+                        py_file = version / name
+                        if py_file.exists():
+                            try:
+                                py_compile.compile(str(py_file), dfile=str(BASE / RUNNER_VERSION / name), doraise=True)
+                            except Exception:
+                                raise ValueError('bundle_syntax_error')
                 if BASE.exists():
                     os.rename(str(version), str(BASE / RUNNER_VERSION))
                 else:
@@ -119,16 +159,17 @@ def install_runner(request):
             finally:
                 if temp.exists():
                     shutil.rmtree(str(temp))
-        # Validate syntax and bytecode generation for all Python programs in the bundle
-        target_dir = BASE / RUNNER_VERSION
-        for name in PROGRAMS:
-            if name.endswith('.py'):
-                py_file = target_dir / name
-                if py_file.exists():
-                    try:
-                        py_compile.compile(str(py_file), doraise=True)
-                    except Exception:
-                        raise ValueError('bundle_syntax_error')
+        else:
+            # Validate syntax and bytecode generation for an existing target directory.
+            target_dir = BASE / RUNNER_VERSION
+            for name in PROGRAMS:
+                if name.endswith('.py'):
+                    py_file = target_dir / name
+                    if py_file.exists():
+                        try:
+                            py_compile.compile(str(py_file), doraise=True)
+                        except Exception:
+                            raise ValueError('bundle_syntax_error')
         previous_unit = UNIT.read_bytes() if UNIT.exists() else None
         try:
             if changing:
@@ -175,6 +216,8 @@ def install_runner(request):
                     subprocess.run(['/usr/bin/systemctl', 'restart', 'tunhub-runner.service'], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
                 except Exception:
                     pass
+                if created_version and (str(BASE / RUNNER_VERSION) + '/').encode('utf-8') not in previous_unit:
+                    shutil.rmtree(str(BASE / RUNNER_VERSION), ignore_errors=True)
             raise
 
 

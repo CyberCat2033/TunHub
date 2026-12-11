@@ -277,6 +277,22 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual(h.SOCKET_CONFIG.read_bytes(), h.content(entry))
         self.assertEqual(h.SOCKET_CONFIG.stat().st_mode & 0o777, 0o640)
 
+    def test_socket_dropin_formats_wildcard_listener_without_host_prefix(self):
+        self.set_info(socket_activation=True, listeners=['*:22'])
+        h.apply_policy(JOB, h.load_info(JOB), False)
+        text = h.SOCKET_CONFIG.read_text()
+        self.assertIn('ListenStream=22\n', text)
+        self.assertIn('ListenStream=2222\n', text)
+        self.assertNotIn('*:', text)
+
+        self.info = h.load_info(JOB)
+        self.set_info(listeners=['127.0.0.1:22', '[::]:22', '[fe80::1%eth0]:22'])
+        h.apply_policy(JOB, h.load_info(JOB), False)
+        explicit = h.SOCKET_CONFIG.read_text()
+        self.assertIn('ListenStream=127.0.0.1:22\n', explicit)
+        self.assertIn('ListenStream=[::]:22\n', explicit)
+        self.assertIn('ListenStream=[fe80::1%eth0]:2222\n', explicit)
+
     def test_unowned_account_is_never_deleted(self):
         self.user.pw_gecos = 'someone else'
         self.assertEqual(self.rpc('abort')['code'], 'ssh_harden_failed')

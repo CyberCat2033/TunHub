@@ -637,6 +637,35 @@ class RunnerCoreTests(unittest.TestCase):
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
         self.assertFalse(worker_running(self.directory))
 
+    def test_worker_lock_ignores_same_inode_on_other_device(self):
+        from io import StringIO
+        from runner import worker_running
+        lock_file = self.directory / 'worker.lock'
+        lock_file.write_text('')
+        st = os.stat(str(lock_file))
+        major, minor = os.major(st.st_dev), os.minor(st.st_dev)
+        proc_locks = (
+            f'1: FLOCK  ADVISORY  WRITE 1234 {major ^ 1:02x}:{minor:02x}:{st.st_ino} 0 EOF\n'
+            f'2: FLOCK  ADVISORY  WRITE 1235 {major:02x}:{minor ^ 1:02x}:{st.st_ino} 0 EOF\n'
+            f'3: FLOCK  ADVISORY  WRITE 1236 zz:yy:{st.st_ino} 0 EOF\n'
+        )
+        with patch('runner.open', create=True, return_value=StringIO(proc_locks)):
+            self.assertFalse(worker_running(self.directory))
+
+    def test_worker_lock_matches_major_minor_and_inode(self):
+        from io import StringIO
+        from runner import worker_running
+        lock_file = self.directory / 'worker.lock'
+        lock_file.write_text('')
+        st = os.stat(str(lock_file))
+        major, minor = os.major(st.st_dev), os.minor(st.st_dev)
+        proc_locks = (
+            f'1: FLOCK  ADVISORY  WRITE 1234 {major ^ 1:02x}:{minor:02x}:{st.st_ino} 0 EOF\n'
+            f'2: FLOCK  ADVISORY  WRITE 5678 {major:02x}:{minor:02x}:{st.st_ino} 0 EOF\n'
+        )
+        with patch('runner.open', create=True, return_value=StringIO(proc_locks)):
+            self.assertTrue(worker_running(self.directory))
+
     def _stale(self):
         with self.store.db:
             self.store.db.execute('INSERT OR REPLACE INTO health VALUES (1, ?)', (time.time() - 600,))
@@ -880,6 +909,38 @@ class RunnerCoreTests(unittest.TestCase):
         row = self.store.db.execute('SELECT heartbeat FROM health WHERE id=1').fetchone()
         self.assertIsNotNone(row)
         self.assertGreaterEqual(row[0], calls[2] - 0.1)
+
+    def test_front_apply_jobs_defer_to_guard_apt_unless_cancelled(self):
+        class Task:
+            def rollback(self):
+                pass
+
+        for number, kind in enumerate(('vless_apply', 'tt_apply'), start=1):
+            with self.subTest(kind=kind):
+                job_id = self._job(number, status='planned', checkpoint=0, kind=kind, cancel=0)
+                with patch('runner.guard_apt_running', return_value=True), \
+                     patch('runner.validate_request', side_effect=lambda r: r), \
+                     patch('runner.VlessApply', return_value=Task()) as vless_cls, \
+                     patch('runner.TtApply', return_value=Task()) as tt_cls:
+                    self.assertEqual(self.store.tick(), 1)
+                vless_cls.assert_not_called()
+                tt_cls.assert_not_called()
+                self.assertEqual(
+                    self.store.db.execute('SELECT status FROM jobs WHERE id=?', (job_id,)).fetchone()[0],
+                    'planned',
+                )
+                with self.store.db:
+                    self.store.db.execute('UPDATE jobs SET cancel=1 WHERE id=?', (job_id,))
+                with patch('runner.guard_apt_running', return_value=True), \
+                     patch('runner.validate_request', side_effect=lambda r: r), \
+                     patch('runner.VlessApply', return_value=Task()), \
+                     patch('runner.TtApply', return_value=Task()), \
+                     patch('traffic.safe_sample'):
+                    self.assertEqual(self.store.tick(), 0.1)
+                self.assertEqual(
+                    self.store.db.execute('SELECT status FROM jobs WHERE id=?', (job_id,)).fetchone()[0],
+                    'cancelled',
+                )
 
 
 if __name__ == '__main__':

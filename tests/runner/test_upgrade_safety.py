@@ -561,6 +561,156 @@ class InstallerBusyTests(unittest.TestCase):
         self.assertEqual(str(ctx.exception), 'busy')
         run.assert_not_called()
 
+    def _minimal_install_request(self):
+        import hashlib
+        unit = hashlib.sha256(b'').hexdigest()
+        hashes = {'tunhub-runner.service': unit}
+        bundle = dict(files={'tunhub-runner.service': ''}, hashes=hashes,
+                      release=hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest())
+        before = dict(supported=True, fingerprint='f', state='installed', release='old', upgradable=True, active=True)
+        return before, dict(fingerprint='f', bundle=bundle)
+
+    def _patched_state_path(self):
+        state, real_path = self.state, install.Path
+        def path(value, *rest):
+            value = str(value)
+            if value.startswith('/var/lib/tunhub-runner'):
+                return real_path(str(state) + value[len('/var/lib/tunhub-runner'):], *rest)
+            return real_path(value, *rest)
+        return path
+
+    def test_worker_running_matches_device_and_inode(self):
+        lock_file = self.state / 'worker.lock'
+        lock_file.write_bytes(b'')
+        st = os.stat(str(lock_file))
+        major, minor, inode = os.major(st.st_dev), os.minor(st.st_dev), st.st_ino
+        other_major = (major + 1) & 0xff
+        wrong_dev = f'1: FLOCK  ADVISORY  WRITE 12345 {other_major:02x}:{minor:02x}:{inode} 0 EOF\n'
+        right_dev = f'1: FLOCK  ADVISORY  WRITE 12345 {major:02x}:{minor:02x}:{inode} 0 EOF\n'
+        with patch('builtins.open', return_value=io.StringIO(wrong_dev)):
+            self.assertFalse(install.worker_running(self.state))
+        with patch('builtins.open', return_value=io.StringIO(right_dev)):
+            self.assertTrue(install.worker_running(self.state))
+
+    def test_stale_heartbeat_with_worker_lock_refuses_and_keeps_running_job(self):
+        import fcntl
+        store = Store(self.state)
+        self.addCleanup(store.close)
+        store.db.execute('UPDATE health SET heartbeat=? WHERE id=1', (time.time() - 120,))
+        store.db.commit()
+        req = {'version': 1, 'action': 'submit', 'id': 'a' * 32, 'kind': 'diagnostic', 'count': 1, 'interval': 1}
+        insert_job_row(store, req, status='running', checkpoint=0)
+        lock_path = self.state / 'worker.lock'
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        before, request = self._minimal_install_request()
+        with patch.object(install.os, 'geteuid', return_value=0), \
+             patch.object(install, 'install_lock', MagicMock()), \
+             patch.object(install, 'inspect_runner', return_value=before, create=True), \
+             patch.object(install, 'PROGRAMS', (), create=True), \
+             patch.object(install, 'Path', side_effect=self._patched_state_path()), \
+             patch.object(install.subprocess, 'run') as run:
+            with self.assertRaises(ValueError) as ctx:
+                install.install_runner(request)
+        self.assertEqual(str(ctx.exception), 'busy')
+        run.assert_not_called()
+        row = store.db.execute('SELECT status FROM jobs WHERE id=?', ('a' * 32,)).fetchone()
+        self.assertEqual(row[0], 'running')
+
+    def test_stale_heartbeat_without_worker_lock_still_refuses_active_transaction(self):
+        self.xray(phase='replacing', deadline=time.time() + 100)
+        store = Store(self.state)
+        self.addCleanup(store.close)
+        store.db.execute('UPDATE health SET heartbeat=? WHERE id=1', (time.time() - 120,))
+        store.db.commit()
+        req = {'version': 1, 'action': 'submit', 'id': 'b' * 32, 'kind': 'diagnostic', 'count': 1, 'interval': 1}
+        insert_job_row(store, req, status='running', checkpoint=0)
+        before, request = self._minimal_install_request()
+        with patch.object(install.os, 'geteuid', return_value=0), \
+             patch.object(install, 'install_lock', MagicMock()), \
+             patch.object(install, 'inspect_runner', return_value=before, create=True), \
+             patch.object(install, 'PROGRAMS', (), create=True), \
+             patch.object(install, 'Path', side_effect=self._patched_state_path()), \
+             patch.object(install.subprocess, 'run') as run:
+            with self.assertRaises(ValueError) as ctx:
+                install.install_runner(request)
+        self.assertEqual(str(ctx.exception), 'busy')
+        run.assert_not_called()
+        row = store.db.execute('SELECT status FROM jobs WHERE id=?', ('b' * 32,)).fetchone()
+        self.assertEqual(row[0], 'running')
+
+    def _bundle_request(self, program_files, unit_bytes):
+        import base64
+        import hashlib
+        raw = dict(program_files)
+        raw['tunhub-runner.service'] = unit_bytes
+        encoded = {k: base64.b64encode(v).decode('ascii') for k, v in raw.items()}
+        hashes = {k: hashlib.sha256(v).hexdigest() for k, v in raw.items()}
+        release = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+        bundle = dict(files=encoded, hashes=hashes, release=release)
+        before = dict(supported=True, fingerprint='f', state='installed', release='old', upgradable=True, active=True)
+        return before, dict(fingerprint='f', bundle=bundle)
+
+    def test_syntax_error_does_not_publish_version_dir(self):
+        base = self.state / 'lib' / 'tunhub-runner'
+        (base / 'v119').mkdir(parents=True)
+        (base / 'v119' / 'runner.py').write_text('print("ok")\n')
+        unit = self.state / 'tunhub-runner.service'
+        old_unit = f'[Service]\nExecStart=/usr/bin/python3 -I {base}/v119/runner.py daemon\n'.encode()
+        new_unit = f'[Service]\nExecStart=/usr/bin/python3 -I {base}/v120/runner.py daemon\n'.encode()
+        unit.write_bytes(old_unit)
+        before, request = self._bundle_request({'runner.py': b'def broken(:\n'}, new_unit)
+        with patch.object(install.os, 'geteuid', return_value=0), \
+             patch.object(install, 'install_lock', MagicMock()), \
+             patch.object(install, 'inspect_runner', return_value=before, create=True), \
+             patch.object(install, 'PROGRAMS', ('runner.py',), create=True), \
+             patch.object(install, 'BASE', base, create=True), \
+             patch.object(install, 'RUNNER_VERSION', 'v120', create=True), \
+             patch.object(install, 'UNIT', unit, create=True), \
+             patch.object(install, 'SERVICE', 'tunhub-runner.service', create=True), \
+             patch.object(install, 'Path', side_effect=self._patched_state_path()), \
+             patch.object(install.subprocess, 'run') as run:
+            with self.assertRaises(ValueError) as ctx:
+                install.install_runner(request)
+        self.assertEqual(str(ctx.exception), 'bundle_syntax_error')
+        self.assertFalse((base / 'v120').exists())
+        self.assertTrue((base / 'v119' / 'runner.py').exists())
+        self.assertEqual(unit.read_bytes(), old_unit)
+        run.assert_not_called()
+
+    def test_failed_service_start_rolls_back_unit_and_removes_new_version_dir(self):
+        import subprocess
+        base = self.state / 'lib' / 'tunhub-runner'
+        (base / 'v119').mkdir(parents=True)
+        (base / 'v119' / 'runner.py').write_text('print("ok")\n')
+        unit = self.state / 'tunhub-runner.service'
+        old_unit = f'[Service]\nExecStart=/usr/bin/python3 -I {base}/v119/runner.py daemon\n'.encode()
+        new_unit = f'[Service]\nExecStart=/usr/bin/python3 -I {base}/v120/runner.py daemon\n'.encode()
+        unit.write_bytes(old_unit)
+        before, request = self._bundle_request({'runner.py': b'x = 1\n'}, new_unit)
+
+        def fake_run(argv, **kwargs):
+            if argv[:3] == ['/usr/bin/systemctl', 'enable', '--now']:
+                raise subprocess.CalledProcessError(1, argv)
+            return subprocess.CompletedProcess(argv, 0)
+
+        with patch.object(install.os, 'geteuid', return_value=0), \
+             patch.object(install, 'install_lock', MagicMock()), \
+             patch.object(install, 'inspect_runner', return_value=before, create=True), \
+             patch.object(install, 'PROGRAMS', ('runner.py',), create=True), \
+             patch.object(install, 'BASE', base, create=True), \
+             patch.object(install, 'RUNNER_VERSION', 'v120', create=True), \
+             patch.object(install, 'UNIT', unit, create=True), \
+             patch.object(install, 'SERVICE', 'tunhub-runner.service', create=True), \
+             patch.object(install, 'Path', side_effect=self._patched_state_path()), \
+             patch.object(install.subprocess, 'run', side_effect=fake_run):
+            with self.assertRaises(subprocess.CalledProcessError):
+                install.install_runner(request)
+        self.assertEqual(unit.read_bytes(), old_unit)
+        self.assertFalse((base / 'v120').exists())
+        self.assertTrue((base / 'v119' / 'runner.py').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

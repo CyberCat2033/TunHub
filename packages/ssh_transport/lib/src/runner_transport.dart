@@ -69,19 +69,36 @@ final class SshRunnerTransport implements RunnerTransport {
     }
   }
 
-  // The installer retains predecessor directories, so a fixed version path
-  // would keep serving RPC from old code after an upgrade. The newest
-  // installed runner owns the RPC, matching the running service.
-  static String get _rpcDispatchCommand => python(
-    "import os, glob, sys\n"
-    "def _v(x):\n"
-    "    try: return int(x.split('/v')[1].split('/')[0])\n"
-    "    except Exception: return 0\n"
-    "candidates = sorted(glob.glob('/usr/local/lib/tunhub-runner/v*/runner.py'), key=_v)\n"
-    "if candidates:\n"
-    "    os.execv('/usr/bin/python3', ['/usr/bin/python3', '-I', candidates[-1], 'rpc'])\n"
-    "sys.exit(1)",
-  );
+  // The installer retains predecessor directories, so RPC must follow the
+  // version configured in tunhub-runner.service, falling back to the newest
+  // installed directory only if the unit file is missing or unparseable.
+  static String rpcDispatchSource({
+    String unitPath = '/etc/systemd/system/tunhub-runner.service',
+    String runnerBase = '/usr/local/lib/tunhub-runner',
+  }) =>
+      "import os, glob, re, sys\n"
+      "unit = ${jsonEncode(unitPath)}\n"
+      "base = ${jsonEncode(runnerBase)}\n"
+      "pat = re.escape(base) + r'/v\\d+/runner\\.py'\n"
+      "try:\n"
+      "    with open(unit) as f:\n"
+      "        for line in f:\n"
+      "            s = line.strip()\n"
+      "            if s.startswith('ExecStart='):\n"
+      "                m = re.search(pat, s)\n"
+      "                if m and os.path.isfile(m.group(0)):\n"
+      "                    os.execv('/usr/bin/python3', ['/usr/bin/python3', '-I', m.group(0), 'rpc'])\n"
+      "except OSError:\n"
+      "    pass\n"
+      "def _v(x):\n"
+      "    try: return int(x.split('/v')[1].split('/')[0])\n"
+      "    except Exception: return 0\n"
+      "candidates = sorted(glob.glob(base + '/v*/runner.py'), key=_v)\n"
+      "if candidates:\n"
+      "    os.execv('/usr/bin/python3', ['/usr/bin/python3', '-I', candidates[-1], 'rpc'])\n"
+      "sys.exit(1)";
+
+  static String get _rpcDispatchCommand => python(rpcDispatchSource());
 
   @override
   Future<RunnerResponse> request(
@@ -122,47 +139,69 @@ final class SshRunnerTransport implements RunnerTransport {
     );
   }
 
+  static String emergencyResetSource({
+    String stateDir = '/var/lib/tunhub-runner',
+    String unitName = 'tunhub-runner.service',
+  }) =>
+      "import sqlite3, subprocess, sys, json, os, glob, tempfile\n"
+      "s = ${jsonEncode(stateDir)}\n"
+      "u = ${jsonEncode(unitName)}\n"
+      "try:\n"
+      "    subprocess.run(['/usr/bin/systemctl', 'stop', u], check=False, timeout=30)\n"
+      "except Exception:\n"
+      "    pass\n"
+      "try:\n"
+      "    db = sqlite3.connect(s + '/jobs.sqlite')\n"
+      "    db.execute(\"UPDATE jobs SET status='cancelled', cancel=1 WHERE status IN ('planned','running')\")\n"
+      "    db.commit()\n"
+      "    db.close()\n"
+      "except Exception:\n"
+      "    pass\n"
+      "for p in glob.glob(s + '/connectivity-probes/*.json'):\n"
+      "    try: os.unlink(p)\n"
+      "    except Exception: pass\n"
+      "for p in glob.glob(s + '/apt-*.started'):\n"
+      "    try: os.unlink(p)\n"
+      "    except Exception: pass\n"
+      "for p in glob.glob(s + '/xray-upgrades/*/state.json'):\n"
+      "    if os.path.islink(p):\n"
+      "        continue\n"
+      "    tmp = None\n"
+      "    try:\n"
+      "        with open(p, 'r', encoding='utf-8') as f:\n"
+      "            data = json.loads(f.read())\n"
+      "        if data.get('phase') not in ('committed', 'rolled_back', 'not_changed'):\n"
+      "            data['phase'] = 'rolled_back'\n"
+      "            data['code'] = 'cancelled'\n"
+      "            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p))\n"
+      "            with os.fdopen(fd, 'w', encoding='utf-8') as tf:\n"
+      "                tf.write(json.dumps(data))\n"
+      "                tf.flush()\n"
+      "                os.fsync(tf.fileno())\n"
+      "            os.replace(tmp, p)\n"
+      "            tmp = None\n"
+      "    except Exception:\n"
+      "        if tmp is not None:\n"
+      "            try: os.unlink(tmp)\n"
+      "            except Exception: pass\n"
+      "try:\n"
+      "    subprocess.run(['/usr/bin/systemctl', 'start', u], check=False, timeout=30)\n"
+      "except Exception:\n"
+      "    pass\n"
+      "print('__TUNHUB_RUNNER_INPUT__', file=sys.stderr, flush=True)\n"
+      "print(json.dumps({'version': 1, 'code': 'ok', 'alive': True, 'jobs': []}))";
+
   @override
   Future<void> emergencyReset(
     CancellationToken cancellation, {
     String? sudoPassword,
   }) async {
-    try {
-      await _privileged(
-        python(
-          "import sqlite3, subprocess, sys, json, os, glob\n"
-          "s = '/var/lib/tunhub-runner'\n"
-          "u = 'tunhub-runner.service'\n"
-          "try:\n"
-          "    db = sqlite3.connect(s + '/jobs.sqlite')\n"
-          "    db.execute(\"UPDATE jobs SET status='cancelled', cancel=1 WHERE status IN ('planned','running')\")\n"
-          "    db.commit()\n"
-          "    db.close()\n"
-          "except Exception:\n"
-          "    pass\n"
-          "for p in glob.glob(s + '/connectivity-probes/*.json'):\n"
-          "    try: os.unlink(p)\n"
-          "    except Exception: pass\n"
-          "for p in glob.glob(s + '/apt-*.started'):\n"
-          "    try: os.unlink(p)\n"
-          "    except Exception: pass\n"
-          "for p in glob.glob(s + '/xray-upgrades/*/state.json'):\n"
-          "    try:\n"
-          "        data = json.loads(open(p).read())\n"
-          "        if data.get('phase') not in ('committed', 'rolled_back', 'not_changed'):\n"
-          "            data['phase'] = 'rolled_back'\n"
-          "            data['code'] = 'cancelled'\n"
-          "            open(p, 'w').write(json.dumps(data))\n"
-          "    except Exception: pass\n"
-          "subprocess.run(['systemctl', 'restart', u], check=False)\n"
-          "print('__TUNHUB_RUNNER_INPUT__', file=sys.stderr, flush=True)\n"
-          "print(json.dumps({'version': 1, 'code': 'ok', 'alive': True, 'jobs': []}))",
-        ),
-        '{}',
-        cancellation,
-        sudoPassword: sudoPassword,
-      );
-    } catch (_) {}
+    await _privileged(
+      python(emergencyResetSource()),
+      '{}',
+      cancellation,
+      sudoPassword: sudoPassword,
+    );
   }
 
   Future<RemoteCommandResult> _privileged(

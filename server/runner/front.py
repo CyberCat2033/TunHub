@@ -1216,7 +1216,7 @@ class FrontApply:
                     confirm()
                 elif not settle(absent):
                     raise FrontError('front_service_failed')
-        if not value['enabled'] and value.get('items') and checkpoint in (3, 4):
+        if not value['enabled'] and checkpoint in (3, 4):
             self.leave(value, checkpoint)
         with self.store.db:
             self.store.checkpoint(self.req['id'], checkpoint + 1, EVENTS[checkpoint], COUNT)
@@ -1225,15 +1225,17 @@ class FrontApply:
         """Once the front released their addresses: the resources listen on
         their own address:443 again (QUIC of TrustTunnel stays off, its exit
         stays), certbot renews on its own port 80; confirmed by reading."""
-        import front_join
         import tt_certificates
+        items = value.get('items')
         if checkpoint == 3:
             if not settle(absent):
                 raise FrontError('front_service_failed')
             if not value.get('releasing'):
                 self.mark(value, 'releasing')
-            front_join.release(self.store, value['items'])
-        elif not settle(lambda: all(not port_available(i['address'], TLS_PORT) for i in value['items'] if i['enabled'])):
+            if items:
+                import front_join
+                front_join.release(self.store, items)
+        elif items and not settle(lambda: all(not port_available(i['address'], TLS_PORT) for i in items if i['enabled'])):
             raise FrontError('front_service_failed')
         tt_certificates.renewal_routes(None)
 
@@ -1253,7 +1255,7 @@ class FrontApply:
         if value.get('started'):
             if not value.get('rollingBack'):
                 self.mark(value, 'rollingBack')
-            if value.get('releasing'):
+            if value.get('releasing') and value.get('items'):
                 # Resources leave their addresses before the front takes them.
                 import front_join
                 front_join.unrelease(self.store, value['items'], value['moved'])

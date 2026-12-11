@@ -339,7 +339,12 @@ class SshHardenController extends ChangeNotifier {
         finalConnection?.close();
         finalConnection = null;
         final aborted = await _request(RunnerRequest.sshHardenAbort(id));
-        if (aborted.aborted) await _restoreOriginal(id);
+        if (aborted.aborted) {
+          await _restoreOriginal(id);
+        } else if (aborted.phase == 'rolling_back') {
+          stage = SshHardenStage.aborting;
+          return;
+        }
       }
       rethrow;
     } finally {
