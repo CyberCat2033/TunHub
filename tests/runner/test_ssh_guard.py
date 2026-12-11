@@ -63,6 +63,7 @@ class FakeHost:
         self.systemd_silent = False
         self.unbans = []
         self.reload_status = 0
+        self.uptime = 1000.0
 
     def maybe_crash(self, key):
         if self.crash == key:
@@ -182,6 +183,7 @@ class SshGuardTests(unittest.TestCase):
                               ('ssh_guard.call', self.host.call),
                               ('ssh_guard.ssh_ports', lambda: list(self.host.ports) if self.host.ports else None),
                               ('ssh_guard.apt_busy', lambda: self.host.lock_busy),
+                              ('ssh_guard.uptime', lambda: self.host.uptime),
                               ('apt.start', self.host.start),
                               ('apt.unit_properties', self.host.unit_properties),
                               ('apt.dpkg_interrupted', lambda: self.host.dpkg_broken),
@@ -995,6 +997,45 @@ class SshGuardTests(unittest.TestCase):
         self.rpc('ssh_guard_enable')
         self.until('active')
         self.assertEqual(len(self.host.starts), 4)
+
+    def test_post_reboot_startup_race_recovers_without_sticking_in_degraded(self):
+        self.until('active')
+        # Simulate reboot: fresh daemon timers, low uptime, fail2ban still starting.
+        g._timers.clear()
+        self.host.uptime = 15.0
+        self.host.running = False
+        self.assertEqual(self.look(), 'active')
+        # Live RPC honestly reports degraded while fail2ban is not answering yet.
+        self.assertEqual(self.rpc('ssh_guard_state')['sshGuard']['state'], 'degraded')
+        # Once fail2ban finishes starting within BOOT_GRACE, both daemon and RPC are active.
+        self.host.uptime = 20.0
+        self.host.running = True
+        self.assertEqual(self.look(), 'active')
+        reply = self.rpc('ssh_guard_state')['sshGuard']
+        self.assertEqual((reply['state'], reply['code'], reply['banned']), ('active', None, 1))
+
+    def test_post_reboot_service_still_down_after_boot_grace_degrades_then_heals(self):
+        self.until('active')
+        g._timers.clear()
+        self.host.uptime = 15.0
+        self.host.running = False
+        self.assertEqual(self.look(), 'active')
+        # Still down after BOOT_GRACE -> honestly degrades.
+        self.host.uptime = g.BOOT_GRACE + 5.0
+        self.assertEqual(self.look(), 'degraded')
+        self.assertEqual(g.load(self.root)['code'], 'ssh_guard_service_failed')
+        # When fail2ban comes back up, live RPC immediately recovers to active...
+        self.host.running = True
+        reply = self.rpc('ssh_guard_state')['sshGuard']
+        self.assertEqual((reply['state'], reply['code'], reply['banned']), ('active', None, 1))
+        # ...unless jail config does not match, which stays honestly degraded.
+        self.host.loaded['maxretry'] = '99'
+        bad = self.rpc('ssh_guard_state')['sshGuard']
+        self.assertEqual((bad['state'], bad['code']), ('degraded', 'ssh_guard_config_failed'))
+        self.host.loaded['maxretry'] = str(g.MAX_RETRY)
+        # And the daemon heals stored state on SYNC_INTERVAL without waiting HEALTH_INTERVAL.
+        self.assertEqual(self.look(g.SYNC_INTERVAL), 'active')
+        self.assertIsNone(g.load(self.root)['code'])
 
 
 class AptStartTests(unittest.TestCase):

@@ -27,6 +27,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- SSH brute-force protection no longer shows a false `degraded` state right after a server reboot while `fail2ban` is still starting, and recovers promptly once `fail2ban` is up (runner v121).
 - The license notices shipped beside the Mihomo core (`data/mihomo/notices` on desktop, the app's assets on Android) now hold each linked Go module's own license. Release builds put the GPL text of TunHub's wrapper there for every module, an MIT one included; the licenses page in the app was correct.
 - TrustTunnel with a certificate from your own CA no longer fails right after restart on servers with Python 3.13+ (Ubuntu 26.04): the check after restart no longer demands extensions such a CA may lack and that the certificate import does not require (runner v118).
 - “Check all” checked only the first connection: the others were refused while it ran and were left without a result. Connections are now checked one after another, so a server never gets several checks at once.

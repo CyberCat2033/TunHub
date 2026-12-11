@@ -1,6 +1,6 @@
 {
-  "version": 120,
-  "release": "0f0357e003701f65b2efbcc5ef73c9a822168f1e12b468fedccb96be8540f080",
+  "version": 121,
+  "release": "f2dec58e2c3f6d4ba70040c043798b4a31d64cd49d952251ce7f3876895e83af",
   "hashes": {
     "apt.py": "7e321c6b2fbc1fcebaa298ede835a8fc807fbd295dba5ee260d5d57a6138317d",
     "awg.py": "15bc8ac0b5c703fd9c61580cf386523f3bd03cd4b91884211822dda62c90ecc0",
@@ -39,7 +39,7 @@
     "runner_incidents.py": "2052f2d6c7033ce51fcfa60100fa1510926a6c9f297dde9f6fda0483f15f2591",
     "runner_inspect.py": "c2865554f738c1225bfcc8cad830d46c1a5177b66ca664fdfce1c9a7683303dd",
     "server_reboot.py": "0427b64804c01281e2e55b32b685ba059d289fe6e87b3151d779662529f1ac04",
-    "ssh_guard.py": "1ac0c4afa6422f2e8d3fc9cd0e0ae189df78611d763eda3b2b07a542373414f2",
+    "ssh_guard.py": "fe7f44b416a5460e21e6acf74d9a9a599f02254e0b979b497c843db46eb20bb8",
     "ssh_harden.py": "1686ded6eef9e719e46476be4728619fd8211c347ab1210b36167b35b9694c55",
     "sysutil.py": "571e7381363649180dca566091d475bd9b6fe5ba482981e57a1ab7c563e2725f",
     "tls_search.py": "91d9dc27aec11e383942506a6ab08fd88fb2713d49d958531b7b76678d59c67b",
@@ -54,7 +54,7 @@
     "tt_tomli_parser.py": "8d9b29aad227de145893851342ec43de4a1b88fd8e6ab70ddec2b79db61651e2",
     "tt_tomli_re.py": "1232a091728a07c08a6ed384c4d5ffd9cc1e1d31690b3f771a6527c0ba7e8907",
     "tt_tomli_types.py": "f864c6d9552a929c7032ace654ee05ef26ca75d21b027b801d77e65907138b74",
-    "tunhub-runner.service": "d3bc80c7254c9e6eed02e403eb9b9a5922dddfe160295a49c90c22a8be39093d",
+    "tunhub-runner.service": "2d2dee178dac2b3bb5e2c11016a92c073520d7bd7d69780adf3455dc3103bc5d",
     "upgrade_checks.py": "7eaa4eca3e41620ec1df0dd9955a1ec23ad35dcf0c525fdfd11a351637b05f7e",
     "upgrade_probe.py": "ec1b081ecfd993a8bfb53c7085d2a4aaf8a5bc7caa35c1fb5ffbcfddc1f3c8d8",
     "vless.py": "605f31a21aa167ef94f1a83b24e30983f4cda02bf91950f49a2ee7bb33440cb5",

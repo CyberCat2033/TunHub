@@ -80,6 +80,7 @@ SYNC_INTERVAL = 60  # SSH ports and removal.
 HEALTH_INTERVAL = 900  # The jail itself.
 RECHECK_INTERVAL = 900  # foreign and unsupported.
 VERIFY_WINDOW = 60  # After a restart, for the jail to answer.
+BOOT_GRACE = 120  # After reboot, fail2ban may finish starting after the runner.
 MAX_LAUNCHES = 3  # Starts of one apt step whose end stays unknown.
 RUNTIMES = {'update': 900, 'install': 1800}
 # dpkg states without a working fail2ban: never installed, or removed with
@@ -186,6 +187,14 @@ def write_jail(ports, enabled=True):
             raise GuardError('ssh_guard_config_failed')
     from panel import atomic_file
     atomic_file(jail(), data.encode(), mode=0o644)
+
+
+def uptime():
+    """Seconds since boot, or None when /proc/uptime cannot be read."""
+    try:
+        return float(Path('/proc/uptime').read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 def verify(ports):
@@ -514,8 +523,13 @@ class Guard:
                 self.save()
                 self.expire('health')
                 return
-        if self.due('health', HEALTH_INTERVAL):
+        interval = SYNC_INTERVAL if state['state'] == 'degraded' else HEALTH_INTERVAL
+        if not state.get('reload') and self.due('health', interval):
             ok, code = verify(state.get('ports') or [])
+            if not ok and state['state'] == 'active' and code == 'ssh_guard_service_failed':
+                up = uptime()
+                if up is not None and up < BOOT_GRACE:
+                    return self.expire('health')
             state.update(state='active' if ok else 'degraded', code=code)
             self.save()
 
@@ -577,6 +591,9 @@ def public(store):
         else:
             result['banned'] = int(match.group(1))
             result['bans'] = bans(out)
+            if state['state'] == 'degraded' and not state.get('reload'):
+                ok, code = verify(state.get('ports') or [])
+                result.update(state='active' if ok else 'degraded', code=code)
     return result
 
 
