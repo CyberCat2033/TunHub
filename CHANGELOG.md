@@ -6,6 +6,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-11
+
 ### Added
 
 - Taking an existing 3x-ui VLESS REALITY inbound under management warns when its client SNI is not among its server names: clients with that profile would not connect, so fix the SNI in the panel. The warning also shows when editing the adopted inbound.
