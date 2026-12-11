@@ -302,9 +302,11 @@ void _wired() {
     app.connector.failWith = null;
     expect(await app.catalog.connectForAction('one'), isTrue);
     await app.catalog.sessionFor('one')!.runner.ensurePanelReady();
+    await app.vpn.waitForBackgroundReconcile();
     for (var i = 0; i < 5 && app.submittedKinds.length < 2; i++) {
       await app.vpn.reconcile();
       await pumpEventQueue();
+      await app.vpn.waitForBackgroundReconcile();
     }
     expect(app.submittedKinds, ['vless_apply', 'vless_apply']);
   });
@@ -361,10 +363,12 @@ void _wired() {
 
     // Xray is up now; nobody presses anything.
     app.server.panelIssue = null;
+    await app.vpn.waitForBackgroundReconcile();
     for (var i = 0; i < 6 && app.submittedKinds.isEmpty; i++) {
       app.now = app.now.add(const Duration(seconds: 15));
       await app.vpn.reconcile();
       await pumpEventQueue();
+      await app.vpn.waitForBackgroundReconcile();
     }
     expect(
       app.log,
