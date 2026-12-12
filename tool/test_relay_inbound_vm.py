@@ -314,7 +314,9 @@ PROBE_SOURCE = r"""
 import os,socket,struct,subprocess,tempfile,time
 from pathlib import Path
 from egress_config import parse_link
-from egress_probe import socks,BINARY
+import egress_probe
+from egress_probe import socks
+binary=egress_probe.xray_path() if hasattr(egress_probe,'xray_path') else egress_probe.BINARY
 uri=json.load(sys.stdin)
 out=parse_link(uri)['outbound'];out['tag']='probe'
 with socket.socket() as sock:
@@ -324,7 +326,7 @@ config=dict(log=dict(loglevel='none'),inbounds=[dict(listen='127.0.0.1',port=por
 result=dict(tcp=None,udp=None)
 with tempfile.TemporaryDirectory(prefix='relay-probe-',dir='/var/lib/tunhub-runner') as temp:
  path=Path(temp)/'c.json';path.write_text(json.dumps(config));path.chmod(0o600)
- process=subprocess.Popen([str(BINARY),'run','-config',str(path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+ process=subprocess.Popen([str(binary),'run','-config',str(path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
  try:
   for _ in range(80):
    try:

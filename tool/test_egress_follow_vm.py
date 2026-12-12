@@ -96,7 +96,9 @@ PROBE_STEPS = r"""
 import os,socket,subprocess,tempfile,time,secrets
 from pathlib import Path
 from egress_config import parse_link
-from egress_probe import socks,BINARY
+import egress_probe
+from egress_probe import socks
+binary=egress_probe.xray_path() if hasattr(egress_probe,'xray_path') else egress_probe.BINARY
 out=parse_link(json.load(sys.stdin))['outbound']
 with socket.socket() as sock:
  sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
@@ -104,7 +106,7 @@ config=dict(log=dict(loglevel='none'),inbounds=[dict(listen='127.0.0.1',port=por
 r={}
 with tempfile.TemporaryDirectory(dir='/var/lib/tunhub-runner') as t:
  path=Path(t)/'c.json';path.write_text(json.dumps(config))
- pr=subprocess.Popen([str(BINARY),'run','-config',str(path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env={**os.environ,'XRAY_LOCATION_ASSET':str(BINARY.parent)})
+ pr=subprocess.Popen([str(binary),'run','-config',str(path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env={**os.environ,'XRAY_LOCATION_ASSET':str(binary.parent)})
  try:
   for _ in range(80):
    try:

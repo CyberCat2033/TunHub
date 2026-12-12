@@ -496,6 +496,12 @@ class ServiceAccessTests(unittest.TestCase):
                     nonlocal current
                     if '/get/' in path: return copy.deepcopy(current)
                     if '/update/' in path: current = copy.deepcopy(value)
+                    if path == '/panel/api/clients/list': return []
+                    if path.startswith('/panel/api/clients/del/'):
+                        email = path.rsplit('/', 1)[1]
+                        s = object_field(current['settings'])
+                        s['clients'] = [c for c in s.get('clients', []) if c.get('email') != email]
+                        current = {**current, 'settings': json.dumps(s)}
             req = dict(id='a' * 32, payload='{}')
             task = a.AccessApply(store, req)
             task.intent.write_text(json.dumps(dict(panelId='b' * 32, inboundId=1, key='c' * 64,

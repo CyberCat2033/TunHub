@@ -156,7 +156,8 @@ def configure_repo(codename, arch):
 def install(job_id):
     """Install tor from deb.torproject.org via apt.py. Returns True if apt ran."""
     codename, arch = check_platform()
-    if TOR_BIN.is_file() and SOURCES.is_file():
+    had_tor = TOR_BIN.is_file()
+    if had_tor and SOURCES.is_file():
         return False
     configure_repo(codename, arch)
     from apt import AptError, run as apt_run
@@ -169,6 +170,9 @@ def install(job_id):
         raise EgressError('egress_tor_package_failed') from None
     if not TOR_BIN.is_file():
         raise EgressError('egress_tor_package_failed')
+    if not had_tor:
+        for default_unit in ('tor.service', 'tor@default.service'):
+            _run([SYSTEMCTL, 'disable', '--now', default_unit], timeout=30, check=False)
     return True
 
 

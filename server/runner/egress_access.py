@@ -10,7 +10,7 @@ import vless
 from observed_inbounds import object_field
 from egress_config import EgressError, parse_link
 from panel import atomic_file, safe_file
-from panel_clients import converge, differs, in_transition
+from panel_clients import converge_clients, differs, in_transition
 
 ROOT = Path('/var/lib/tunhub-runner/egress-access')
 
@@ -121,7 +121,7 @@ def ensure_inbound(api, inbound_id, before, after):
     if not vless.subset(vless.normal(after), vless.normal(current)):
         if vless.normal(current) != vless.normal(before) and not in_transition(before, after, current):
             raise EgressError('egress_conflict')
-        current = converge(api, inbound_id, after, before=before)
+        current = converge_clients(api, inbound_id, after, before)
         if not vless.subset(vless.normal(after), vless.normal(current)):
             raise EgressError('egress_config_failed')
     return current
@@ -143,7 +143,7 @@ def restore_client(api, inbound_id, client, before, readd=False):
             raise EgressError('egress_conflict')
         settings['clients'] = [x for x in entries if x not in matches] + prior
         observed, current = current, dict(current, settings=vless.canonical(settings))
-        current = converge(api, inbound_id, current, before=observed)
+        current = converge_clients(api, inbound_id, current, observed)
         if not vless.subset(settings, object_field(current['settings'])):
             raise EgressError('egress_conflict')
     return current

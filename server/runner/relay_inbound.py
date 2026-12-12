@@ -117,6 +117,13 @@ def configure(template, key, remove=None, add=None, last=False):
         # A rule without the user is ours from runner v70-v105.
         if matches not in ([], [rule(tag, key)], [relay_rule(tag)]): raise RelayError('relay_conflict')
         for item in matches: rules.remove(item)
+    if remove or add is not None:
+        # 3x-ui 3.11+ may drop inboundTag from an existing rule on inbound update,
+        # leaving a rule keyed only by this inbound's unique service email.
+        stripped = dict(type='field', outboundTag=TAG, user=[email_for(key)])
+        bare = [x for x in rules if x == stripped]
+        if len(bare) > 1: raise RelayError('relay_conflict')
+        for item in bare: rules.remove(item)
     if add is not None:
         if ours(add): raise RelayError('relay_conflict')
         index = next((i for i, x in enumerate(rules)

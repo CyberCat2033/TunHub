@@ -104,26 +104,64 @@ class TorPlatformAndRepoTests(unittest.TestCase):
 
         tor_bin.unlink()
         calls = []
+        systemctl_calls = []
         with patch.object(t, 'check_platform', return_value=('noble', 'amd64')), \
              patch.object(t, 'configure_repo') as cfg, \
              patch.object(t, 'TOR_BIN', tor_bin), \
              patch.object(t, 'SOURCES', sources), \
+             patch.object(t, '_run', side_effect=lambda argv, **kw: systemctl_calls.append((argv, kw)) or _ok_result(returncode=1)), \
              patch('apt.run', side_effect=lambda args, unit=None: calls.append((args, unit)) or tor_bin.write_bytes(b'elf')):
             self.assertTrue(t.install('1' * 32))
             cfg.assert_called_once_with('noble', 'amd64')
             self.assertEqual(len(calls), 2)
             self.assertIn('tor', calls[1][0])
             self.assertIn('deb.torproject.org-keyring', calls[1][0])
+            self.assertEqual(
+                [argv for argv, _ in systemctl_calls],
+                [
+                    [t.SYSTEMCTL, 'disable', '--now', 'tor.service'],
+                    [t.SYSTEMCTL, 'disable', '--now', 'tor@default.service'],
+                ],
+            )
+            self.assertTrue(all(kw.get('check') is False and kw.get('timeout') for _, kw in systemctl_calls))
 
         tor_bin.unlink()
         with patch.object(t, 'check_platform', return_value=('noble', 'amd64')), \
              patch.object(t, 'configure_repo'), \
              patch.object(t, 'TOR_BIN', tor_bin), \
              patch.object(t, 'SOURCES', sources), \
+             patch.object(t, '_run') as run_mock, \
              patch('apt.run', side_effect=AptError('apt_failed')):
             with self.assertRaises(c.EgressError) as err:
                 t.install('1' * 32)
             self.assertEqual(err.exception.code, 'egress_tor_package_failed')
+            run_mock.assert_not_called()
+
+    def test_install_preserves_preexisting_system_tor_service(self):
+        tor_bin = self.root / 'tor'
+        sources = self.root / 'tunhub-tor.list'
+        tor_bin.write_bytes(b'elf')
+        calls = []
+        with patch.object(t, 'check_platform', return_value=('noble', 'amd64')), \
+             patch.object(t, 'configure_repo') as cfg, \
+             patch.object(t, 'TOR_BIN', tor_bin), \
+             patch.object(t, 'SOURCES', sources), \
+             patch.object(t, '_run') as run_mock, \
+             patch('apt.run', side_effect=lambda args, unit=None: calls.append((args, unit))):
+            self.assertTrue(t.install('1' * 32))
+            cfg.assert_called_once_with('noble', 'amd64')
+            self.assertEqual(len(calls), 2)
+            run_mock.assert_not_called()
+
+        sources.write_text('deb ...\n')
+        with patch.object(t, 'check_platform', return_value=('noble', 'amd64')), \
+             patch.object(t, 'TOR_BIN', tor_bin), \
+             patch.object(t, 'SOURCES', sources), \
+             patch.object(t, '_run') as run_mock, \
+             patch('apt.run') as apt_mock:
+            self.assertFalse(t.install('1' * 32))
+            apt_mock.assert_not_called()
+            run_mock.assert_not_called()
 
 
 class TorConfigAndServiceTests(unittest.TestCase):

@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from urllib.parse import unquote
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'server/runner'))
@@ -41,18 +42,83 @@ K3, K4 = relay.key_for(PANEL, 3), relay.key_for(PANEL, 4)
 
 
 class Panel:
-    def __init__(self, *rows):
+    def __init__(self, *rows, on_update=None):
         self.rows = {r['id']: copy.deepcopy(r) for r in rows}
         self.restarts = 0
+        self.routes = []
+        self.on_update = on_update
+        self.client_records = {}
+        for row in self.rows.values():
+            for client in object_field(row['settings']).get('clients', []):
+                email = client.get('email')
+                if email:
+                    self.client_records[email] = dict(id=len(self.client_records) + 1, email=email,
+                                                      uuid=client.get('id', ''))
+
+    def _clients(self):
+        attached = {}
+        for row in self.rows.values():
+            for client in object_field(row['settings']).get('clients', []):
+                if client.get('email'):
+                    attached.setdefault(client['email'], []).append(row['id'])
+        return [dict(record, inboundIds=attached.get(email, [])) for email, record in self.client_records.items()]
 
     def call(self, path, value=None, form=False):
+        self.routes.append(path)
         if path == '/panel/api/inbounds/list': return [copy.deepcopy(r) for r in self.rows.values()]
         if path.startswith('/panel/api/inbounds/get/'):
             row = self.rows.get(int(path.rsplit('/', 1)[1]))
             if row is None: raise ValueError('panel_api_failed')
             return copy.deepcopy(row)
         if path.startswith('/panel/api/inbounds/update/'):
-            self.rows[int(path.rsplit('/', 1)[1])] = copy.deepcopy(value); return None
+            rid = int(path.rsplit('/', 1)[1])
+            stored = self.rows[rid]
+            updated = copy.deepcopy(value)
+            # 3x-ui 3.9+ keeps stored clients and enable on inbound update.
+            s = object_field(updated['settings'])
+            s['clients'] = object_field(stored['settings']).get('clients', [])
+            updated['settings'] = json.dumps(s)
+            updated['enable'] = stored['enable']
+            self.rows[rid] = updated
+            if self.on_update is not None:
+                self.on_update(rid, updated)
+            return None
+        if path == '/panel/api/clients/list': return copy.deepcopy(self._clients())
+        if path == '/panel/api/clients/add':
+            client = copy.deepcopy(value['client'])
+            if client['email'] in self.client_records: raise ValueError('panel_api_failed')
+            for rid in value['inboundIds']:
+                s = object_field(self.rows[rid]['settings'])
+                s.setdefault('clients', []).append(copy.deepcopy(client))
+                self.rows[rid]['settings'] = json.dumps(s)
+            self.client_records[client['email']] = dict(id=len(self.client_records) + 1, email=client['email'],
+                                                        uuid=client.get('id', ''))
+            return None
+        if path.startswith('/panel/api/clients/update/'):
+            email = unquote(path.rsplit('/', 1)[1])
+            for row in self.rows.values():
+                s = object_field(row['settings'])
+                s['clients'] = [copy.deepcopy(value) if c.get('email') == email else c for c in s.get('clients', [])]
+                row['settings'] = json.dumps(s)
+            return None
+        if path.startswith('/panel/api/clients/del/'):
+            email = unquote(path.rsplit('/', 1)[1])
+            for row in self.rows.values():
+                s = object_field(row['settings'])
+                s['clients'] = [c for c in s.get('clients', []) if c.get('email') != email]
+                row['settings'] = json.dumps(s)
+            self.client_records.pop(email, None)
+            return None
+        if path.endswith('/detach') or path.endswith('/attach'):
+            email = unquote(path.split('/')[-2])
+            record = self.client_records[email]
+            for rid in value['inboundIds']:
+                s = object_field(self.rows[rid]['settings'])
+                s['clients'] = [c for c in s.get('clients', []) if c.get('email') != email]
+                if path.endswith('/attach'):
+                    s['clients'].append(dict(id=record['uuid'], email=email, enable=True))
+                self.rows[rid]['settings'] = json.dumps(s)
+            return None
         if path == '/panel/api/server/restartXrayService': self.restarts += 1; return None
         if path == '/panel/api/server/status': return dict(xray=dict(state='running'))
         raise AssertionError(path)
@@ -121,6 +187,22 @@ class RelayTemplateTests(unittest.TestCase):
         self.assertLess(rules.index(relay.rule('inbound-443', K3)), next(i for i, r in enumerate(rules) if r.get('outboundTag') == egress_config.TAG))
         disabled, _ = egress_config.configure(again, None, 1080, 1081, owned)
         self.assertEqual(disabled, relay.configure(TEMPLATE, K3, add='inbound-443'))
+
+    def test_configure_cleans_stripped_relay_rule(self):
+        broken = copy.deepcopy(TEMPLATE)
+        broken['outbounds'].append(copy.deepcopy(relay.OUTBOUND))
+        broken['routing']['rules'].append(dict(type='field', outboundTag=relay.TAG, user=[relay.email_for(K3)]))
+        repaired = relay.configure(broken, K3, remove='inbound-443', add='inbound-443')
+        self.assertEqual(repaired['routing']['rules'][-1], relay.rule('inbound-443', K3))
+        self.assertEqual([r for r in repaired['routing']['rules'] if r.get('outboundTag') == relay.TAG],
+                         [relay.rule('inbound-443', K3)])
+        # Even without a prior entry (e.g. a leftover broken rule), enable replaces it cleanly.
+        self.assertEqual(relay.configure(broken, K3, add='inbound-443'), repaired)
+        self.assertEqual(relay.configure(broken, K3, remove='inbound-443', last=True), TEMPLATE)
+        dup = copy.deepcopy(broken)
+        dup['routing']['rules'].append(dict(type='field', outboundTag=relay.TAG, user=[relay.email_for(K3)]))
+        with self.assertRaises(relay.RelayError):
+            relay.configure(dup, K3, remove='inbound-443', last=True)
 
 
 class RelayTransactionTests(unittest.TestCase):
@@ -585,6 +667,22 @@ class RelayTransactionTests(unittest.TestCase):
             with self.subTest(resource=resource), self.assertRaises(vless.VlessError) as error:
                 vless.preflight(self.store, payload, self.api, rows=list(self.api.rows.values()))
             self.assertEqual(error.exception.code, 'relay_disable_first')
+
+    def test_relay_apply_avoids_inbounds_update_that_strips_inbound_tag(self):
+        def strip_inbound_tag(rid, updated):
+            for r in self.template.get('routing', {}).get('rules', []):
+                if r.get('outboundTag') == relay.TAG:
+                    r.pop('inboundTag', None)
+        self.api.on_update = strip_inbound_tag
+        self.assertEqual(self.finish(self.submit('b'))['status'], 'succeeded')
+        self.assertIn(relay.rule('inbound-443', K3), self.template['routing']['rules'])
+        self.assertFalse(any('/inbounds/update/' in r for r in self.api.routes))
+        req, _ = self.applied('c', enabled=False)
+        self.assertEqual(self.cancel(req)['status'], 'cancelled')
+        self.assertIn(relay.rule('inbound-443', K3), self.template['routing']['rules'])
+        self.assertEqual(self.finish(self.submit('d', enabled=False))['status'], 'succeeded')
+        self.assertEqual(self.template, TEMPLATE)
+        self.assertFalse(any('/inbounds/update/' in r for r in self.api.routes))
 
 
 if __name__ == '__main__': unittest.main()

@@ -148,18 +148,7 @@ def apply_client(api, inbound_id, op, client, observed, records):
         api.call('/panel/api/clients/add', dict(inboundIds=[inbound_id], client=client))
 
 
-def converge(api, inbound_id, wanted, before=None):
-    """Bring inbound ``inbound_id`` to ``wanted`` and return its readback.
-
-    ``before`` is the row the caller planned ``wanted`` from: only the clients
-    and the ``enable`` flag that this plan changes are then touched, so
-    foreign clients of an adopted inbound (and their later panel edits) stay.
-    Without it every client of the row follows ``wanted``. Each step is
-    decided by a fresh readback, so a repeated call after a crash converges.
-    The caller still verifies the returned row strictly."""
-    api.call('/panel/api/inbounds/update/%d' % inbound_id, wanted)
-    current = read(api, inbound_id)
-    scope = None if before is None else changed_clients(before, wanted)
+def _apply_client_ops(api, inbound_id, wanted, current, scope):
     # A second round updates a client that the first one re-attached.
     for _ in range(2):
         ops = client_ops(wanted, current, scope)
@@ -172,6 +161,37 @@ def converge(api, inbound_id, wanted, before=None):
         for op, client, observed in ops:
             apply_client(api, inbound_id, op, client, observed, records)
         current = read(api, inbound_id)
+    return current
+
+
+def converge_clients(api, inbound_id, wanted, before):
+    """Apply client-only changes through /panel/api/clients/* without calling
+    /panel/api/inbounds/update/:id, falling back to full converge() only when
+    the panel lacks the client routes."""
+    import urllib.error
+    current = read(api, inbound_id)
+    scope = changed_clients(before, wanted)
+    try:
+        return _apply_client_ops(api, inbound_id, wanted, current, scope)
+    except urllib.error.HTTPError as error:
+        if error.code not in (404, 405):
+            raise
+    return converge(api, inbound_id, wanted, before=before)
+
+
+def converge(api, inbound_id, wanted, before=None):
+    """Bring inbound ``inbound_id`` to ``wanted`` and return its readback.
+
+    ``before`` is the row the caller planned ``wanted`` from: only the clients
+    and the ``enable`` flag that this plan changes are then touched, so
+    foreign clients of an adopted inbound (and their later panel edits) stay.
+    Without it every client of the row follows ``wanted``. Each step is
+    decided by a fresh readback, so a repeated call after a crash converges.
+    The caller still verifies the returned row strictly."""
+    api.call('/panel/api/inbounds/update/%d' % inbound_id, wanted)
+    current = read(api, inbound_id)
+    scope = None if before is None else changed_clients(before, wanted)
+    current = _apply_client_ops(api, inbound_id, wanted, current, scope)
     enable = wanted.get('enable')
     if (type(enable) is bool and current.get('enable') is not enable
             and (before is None or before.get('enable') is not enable)):

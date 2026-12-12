@@ -477,6 +477,7 @@ class EgressAccessTests(unittest.TestCase):
             observed = egress_access.ensure_inbound(api, 7, before, after)
             self.assertEqual(set(clients_by_email(observed)), {'foreign', client['email']})
             self.assertEqual(api.client_routes(), ['/panel/api/clients/add'])
+            self.assertFalse(any('/inbounds/update/' in r for r in api.routes))
             # Repeating after a lost reply writes nothing new.
             effects = api.effects
             egress_access.ensure_inbound(api, 7, before, after)
@@ -485,7 +486,27 @@ class EgressAccessTests(unittest.TestCase):
         self.assertEqual(restored['settings']['clients'], [FOREIGN])
         self.assertEqual(api.rows[1]['settings']['clients'], [FOREIGN])
         self.assertEqual(api.client_routes()[-1], '/panel/api/clients/del/' + client['email'])
+        self.assertFalse(any('/inbounds/update/' in r for r in api.routes))
         self.assertGreaterEqual(api.effects, effects)
+
+    def test_converge_clients_falls_back_on_404_for_legacy_panels(self):
+        import urllib.error
+        api = Panel38()
+        api.rows = [inbound(clients=[FOREIGN])]
+        orig = api.call
+
+        def call(path, data=None):
+            if path.startswith('/panel/api/clients/'):
+                api.routes.append(path)
+                raise urllib.error.HTTPError(path, 404, 'Not Found', {}, None)
+            return orig(path, data)
+        api.call = call
+        before = copy.deepcopy(api.rows[0])
+        with patch.object(egress_access, 'records', return_value=[]):
+            client, _, after = egress_access.issue(before, 'k'*64, 'ar_egress_')
+            observed = egress_access.ensure_inbound(api, 7, before, after)
+        self.assertEqual(set(clients_by_email(observed)), {'foreign', client['email']})
+        self.assertIn('/panel/api/inbounds/update/7', api.routes)
 
 
 if __name__ == '__main__':
