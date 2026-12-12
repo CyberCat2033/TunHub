@@ -52,8 +52,9 @@ def public(info=None):
                 except EgressError:
                     bootstrapped = 0
             changed_at = tor_info.get('circuitChangedAt', 0.0)
-            cooldown = (max(0, int(math.ceil(tor.NEWNYM_COOLDOWN - (time.time() - changed_at))))
-                        if changed_at else 0)
+            elapsed = time.time() - changed_at
+            cooldown = (max(0, int(math.ceil(tor.NEWNYM_COOLDOWN - elapsed)))
+                        if changed_at and elapsed >= 0 else 0)
             result['tor'] = dict(
                 serviceActive=active,
                 bootstrapped=bootstrapped,
@@ -477,8 +478,13 @@ class EgressApply:
                             tor.wait_bootstrap(tor_cfg['controlPort'])
                             value['new']['lastCheck'] = probe.check_tor(tor_cfg['socksPort'], tor_cfg['dnsPort'])
                             tor_cfg['circuitChangedAt'] = time.time()
+                        except EgressError as error:
+                            if not old_is_tor and error.code != 'egress_conflict':
+                                try: tor.stop_and_clean()
+                                except Exception: pass
+                            raise
                         except Exception:
-                            if tor_started and not old_is_tor:
+                            if not old_is_tor:
                                 try: tor.stop_and_clean()
                                 except Exception: pass
                             raise

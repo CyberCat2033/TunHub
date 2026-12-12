@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import socket
 import struct
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -333,6 +335,18 @@ class TorRoutingAndProbeTests(unittest.TestCase):
         tampered['routing']['rules'].insert(1, dict(type='field', domain=['leak.example'], outboundTag='direct'))
         self.assertTrue(c.direct_rules(tampered))
 
+        # TOR_DNS outbound must carry explicit finalRules allowing only 127.0.0.1:<dnsPort>.
+        tor_dns_out = next(o for o in t2['outbounds'] if o.get('tag') == c.TOR_DNS)
+        self.assertEqual(tor_dns_out['settings']['finalRules'], [
+            dict(action='allow', ip=['127.0.0.1'], port='9151'),
+            dict(action='block'),
+        ])
+        tampered_dns = copy.deepcopy(t2)
+        next(o for o in tampered_dns['outbounds'] if o.get('tag') == c.TOR_DNS)['settings']['finalRules'] = [
+            dict(action='allow'),
+        ]
+        self.assertTrue(c.direct_rules(tampered_dns))
+
         # Clean removal restores original template (with relay rule moved to end).
         restored, _ = c.configure(t2, None, 1080, 1081, owned2)
         restored = relay.configure(restored, relay_key, remove='inbound-2053', last=True)
@@ -553,6 +567,59 @@ class TorTransactionAndRpcTests(unittest.TestCase):
         diag = dict(version=1, action='submit', id='7' * 32, kind='diagnostic', count=2, interval=1)
         self.assertEqual(self.store.request(diag)['code'], 'ok')
         self.assertEqual(self.store.request(dict(version=1, action='egress_tor_newnym'))['code'], 'busy')
+
+    def test_step_zero_start_failure_cleans_up_tor(self):
+        before = copy.deepcopy(self.config)
+        req = self.submit('8', enabled=True, mode='tor')
+        with patch.object(t, 'start', side_effect=c.EgressError('egress_tor_service_failed')):
+            job = self.finish(req)
+        self.assertEqual(job['status'], 'failed')
+        self.assertIn('stop_and_clean', self.tor_events)
+        self.assertEqual(self.config, before)
+        self.assertFalse(e.STATE.exists())
+
+    def test_step_zero_foreign_unit_conflict_does_not_clean_up(self):
+        req = self.submit('9', enabled=True, mode='tor')
+        with patch.object(t, 'start', side_effect=c.EgressError('egress_conflict')):
+            job = self.finish(req)
+        self.assertEqual(job['status'], 'failed')
+        self.assertNotIn('stop_and_clean', self.tor_events)
+
+    def test_public_cooldown_survives_backward_clock_jump(self):
+        self.assertEqual(self.finish(self.submit('a', enabled=True, mode='tor'))['status'], 'succeeded')
+        saved = e.load()
+        saved['tor']['circuitChangedAt'] = time.time() + 300.0
+        e.save(saved)
+        self.assertEqual(e.public()['tor']['cooldownSec'], 0)
+
+
+class TorUmaskAndClockTests(unittest.TestCase):
+    def test_newnym_survives_backward_clock_jump(self):
+        with patch.object(t, '_control', return_value=['250 OK']):
+            changed = t.newnym(9152, last_changed_at=time.time() + 300.0)
+        self.assertLessEqual(changed, time.time())
+
+    def test_directories_keep_0755_under_umask_0077(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'umask-tor'
+            keyring_dir = Path(tmp) / 'umask-keyrings'
+            old_umask = os.umask(0o077)
+            try:
+                with patch.object(t, 'KEYRING_DIR', keyring_dir), \
+                     patch.object(t, 'KEYRING', keyring_dir / 'tunhub-tor.gpg'), \
+                     patch.object(t, 'SOURCES', Path(tmp) / 'tor.list'), \
+                     patch.object(t, 'PREFS', Path(tmp) / 'tor.prefs'), \
+                     patch.object(t, 'ROOT', root), \
+                     patch.object(t, 'CONFIG', root / 'torrc'), \
+                     patch.object(t, 'UNIT', Path(tmp) / 'tunhub-tor.service'), \
+                     patch.object(t, '_run', return_value=SimpleNamespace(returncode=0, stdout=b'', stderr=b'')), \
+                     patch.object(t, 'service_active', return_value=True):
+                    t.configure_repo('noble', 'amd64')
+                    t.start(9150, 9151, 9152)
+                self.assertEqual(keyring_dir.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(root.stat().st_mode & 0o777, 0o755)
+            finally:
+                os.umask(old_umask)
 
 
 if __name__ == '__main__':

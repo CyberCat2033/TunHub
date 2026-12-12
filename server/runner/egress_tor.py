@@ -134,6 +134,7 @@ def configure_repo(codename, arch):
     if hashlib.sha256(raw).hexdigest() != KEYRING_SHA256:
         raise EgressError('egress_tor_package_failed')
     KEYRING_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
+    KEYRING_DIR.chmod(0o755)
     atomic_file(KEYRING, raw, 0o644)
     source = (
         'deb [arch=%s signed-by=%s] https://deb.torproject.org/torproject.org %s main\n'
@@ -216,6 +217,7 @@ def start(socks_port, dns_port, control_port):
         if UNIT_MARKER not in UNIT.read_text(encoding='utf-8'):
             raise EgressError('egress_conflict')
     ROOT.mkdir(mode=0o755, parents=True, exist_ok=True)
+    ROOT.chmod(0o755)
     atomic_file(CONFIG, render_torrc(socks_port, dns_port, control_port).encode('ascii'), 0o644)
     atomic_file(UNIT, UNIT_TEXT.encode('ascii'), 0o644)
     _run([SYSTEMCTL, 'daemon-reload'], timeout=30)
@@ -327,7 +329,7 @@ def wait_bootstrap(control_port, timeout=BOOTSTRAP_TIMEOUT, interval=1.0, sleep=
 def newnym(control_port, last_changed_at=0.0, now=None):
     """Request a new Tor circuit via SIGNAL NEWNYM, enforcing Tor's 10s rate limit."""
     current = time.time() if now is None else now
-    if last_changed_at and (current - last_changed_at) < NEWNYM_COOLDOWN:
+    if last_changed_at and 0 <= (current - last_changed_at) < NEWNYM_COOLDOWN:
         raise EgressError('egress_tor_newnym_cooldown')
     _control(control_port, 'SIGNAL NEWNYM', timeout=5.0)
     return current

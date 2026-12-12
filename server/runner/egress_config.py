@@ -13,6 +13,7 @@ TUN6 = TAG + '-awg6'
 TOR_DNS = TAG + '-tor-dns'
 BLACKHOLE = TAG + '-blackhole'
 OUTBOUND_TAGS = {TAG, TOR_DNS, BLACKHOLE}
+EGRESS_CLIENT_TAGS = {TAG, TOR_DNS, BLACKHOLE}
 TAGS = {TAG, SOCKS, TUN4, TUN6, TOR_DNS, BLACKHOLE}
 # Our copies of the panel's blocking and API rules ahead of the egress rule,
 # numbered: Xray refuses a repeated ruleTag.
@@ -106,13 +107,21 @@ def parse_link(value):
 
 
 def tor_connection(socks_port, dns_port):
-    """Outbounds and routing rules for 3-hop Tor egress: UDP/53 -> Tor DNSPort,
+    """Outbounds and routing rules for 3-hop Tor egress:
+    UDP/53 -> Tor DNSPort (explicit finalRules allow only 127.0.0.1:<dns_port>
+    so Xray 26 / 3x-ui geoip:private blocks never drop loopback DNS),
     all TCP (including TCP/53) -> Tor SocksPort, all other UDP -> blackhole."""
     outbounds = [
         dict(tag=TAG, protocol='socks',
              settings=dict(servers=[dict(address='127.0.0.1', port=socks_port)])),
         dict(tag=TOR_DNS, protocol='freedom',
-             settings=dict(redirect='127.0.0.1:' + str(dns_port))),
+             settings=dict(
+                 redirect='127.0.0.1:' + str(dns_port),
+                 finalRules=[
+                     dict(action='allow', ip=['127.0.0.1'], port=str(dns_port)),
+                     dict(action='block'),
+                 ],
+             )),
         dict(tag=BLACKHOLE, protocol='blackhole',
              settings=dict(response=dict(type='none'))),
     ]
@@ -132,9 +141,18 @@ def is_tor_dns_outbound(item):
     if not isinstance(item, dict) or item.get('tag') != TOR_DNS or item.get('protocol') != 'freedom':
         return False
     settings = item.get('settings')
-    if not isinstance(settings, dict) or set(settings) != {'redirect'}:
+    if not isinstance(settings, dict):
         return False
-    return isinstance(settings['redirect'], str) and re.fullmatch(r'127\.0\.0\.1:[0-9]{1,5}', settings['redirect']) is not None
+    redirect = settings.get('redirect')
+    if not isinstance(redirect, str) or not re.fullmatch(r'127\.0\.0\.1:[0-9]{1,5}', redirect):
+        return False
+    port = int(redirect.split(':', 1)[1])
+    if not 1 <= port <= 65535:
+        return False
+    return settings.get('finalRules') == [
+        dict(action='allow', ip=['127.0.0.1'], port=str(port)),
+        dict(action='block'),
+    ]
 
 
 def service_inbounds(socks_port, transparent_port):
@@ -199,7 +217,8 @@ def direct_rules(template):
     index = next((i for i, x in enumerate(rules) if x.get('outboundTag') == TAG), len(rules))
     tor_dns_ok = any(is_tor_dns_outbound(x) for x in template.get('outbounds', []))
     return [x for x in rules[:index]
-            if not is_relay_rule(x) and not (tor_dns_ok and is_tor_dns_rule(x))
+            if not is_relay_rule(x)
+            and not (tor_dns_ok and is_tor_dns_rule(x))
             and outcomes(template, x) & (DIRECT | {None})]
 
 

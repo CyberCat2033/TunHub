@@ -20,7 +20,7 @@ from vless import VlessError, canonical, digest, panel_for
 from panel import atomic_file, safe_file
 from observed_inbounds import object_field
 from egress_config import (EgressError, TAG as EGRESS_TAG, TAGS as EGRESS_TAGS,
-                           OUTBOUND_TAGS as EGRESS_OUTBOUND_TAGS, RELAY, RELAY_PREFIX, relay_rule)
+                           EGRESS_CLIENT_TAGS as EGRESS_OUTBOUND_TAGS, RELAY, RELAY_PREFIX, relay_rule)
 import egress_access as access
 
 STATE = Path('/var/lib/tunhub-runner/relay-inbounds.json')

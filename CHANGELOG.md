@@ -6,6 +6,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Client internet egress via Tor (multi-hop): in Server → About → Internet egress, you can now choose “Tor network (multi-hop)” alongside an external VLESS server to route VLESS, TrustTunnel, and AmneziaWG client traffic through a 3-hop Tor circuit on the VPS. The server runner installs `tor` from the official Tor Project apt repository (with pinned GPG key and apt-pinning) into an isolated `tunhub-tor.service`, forwards TCP over Tor `SocksPort`, routes UDP/53 DNS queries through Tor `DNSPort`, drops non-DNS UDP (`blackhole`) so it cannot leak from the server's IP, and keeps relay inbounds exiting directly. The egress card shows active TCP+DNS status, a non-DNS UDP block badge, and a “New circuit” button (`SIGNAL NEWNYM`) with a 10-second cooldown; disabling or rolling back stops and removes the isolated Tor service and restores Xray, TrustTunnel, and firewall rules (runner v125).
+
 ### Fixed
 
 - Additional server runner reliability and security fixes: SSH hardening now places the user's clean public key first and strips cloud-init forced-command entries (`exit 142`) and duplicate keys when copying root's `authorized_keys`; Xray binary selection now detects `arm64`/`aarch64` servers automatically instead of assuming `amd64`; rolling back failed AmneziaWG or TrustTunnel updates no longer starts disabled services; concurrent client egress state updates are serialized with file locking; component upgrade validation enforces mandatory SHA-256 checksums, inline archive size limits, and safe local file checks; panel installation writes the secret web base path directly to `x-ui.db` instead of passing it on the command line; shared-port reconfiguration propagates unit reloads; Go builds terminate their full process group on cancel/timeout; server reboot timeouts use a monotonic clock; and TrustTunnel names reject control characters (runner v123).
