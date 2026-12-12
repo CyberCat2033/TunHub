@@ -472,8 +472,9 @@ final class SharedPortBlocked extends SharedPortOption {
 /// What 443 on [listen] offers a TLS resource ([tls] false: VLESS without
 /// REALITY/TLS) with server [names]. [front] is the server's front state,
 /// null when unknown; [held] the TCP ports the server holds without the
-/// resource itself; [holders] the app's other resources on 443. Unknown is
-/// not busy: the runner checks again when planning.
+/// resource itself; [holders] the app's other resources on 443; [ownId] the
+/// edited resource's id, so its own route behind [front] does not clash
+/// with it. Unknown is not busy: the runner checks again when planning.
 SharedPortOption assessSharedPort({
   required String listen,
   required TlsFrontState? front,
@@ -481,6 +482,7 @@ SharedPortOption assessSharedPort({
   required Iterable<SharedPortHolder> holders,
   Iterable<String> names = const [],
   bool tls = true,
+  String? ownId,
 }) {
   final wanted = {
     for (final n in names)
@@ -504,9 +506,17 @@ SharedPortOption assessSharedPort({
       final routed = concrete
           ? (group?.routes ?? const <TlsFrontRoute>[])
           : [for (final g in front.groups) ...g.routes];
-      final clash = routed.where((r) => overlaps(r.serverNames)).firstOrNull;
+      final clash = routed
+          .where((r) => r.id != ownId && overlaps(r.serverNames))
+          .firstOrNull;
       if (clash != null) {
-        return const SharedPortBlocked(SharedPortBlock.sniOverlap);
+        final holder = holders
+            .where((h) => h.id == clash.id && h.name.trim().isNotEmpty)
+            .firstOrNull;
+        return SharedPortBlocked(
+          SharedPortBlock.sniOverlap,
+          holder: holder?.name,
+        );
       }
       final direct = mine.where((h) => overlaps(h.serverNames)).firstOrNull;
       if (direct != null) {

@@ -377,6 +377,51 @@ void main() {
       expect((clash as SharedPortBlocked).reason, SharedPortBlock.sniOverlap);
     });
 
+    test('editing a resource behind the front skips its own SNI', () {
+      expect(
+        assessSharedPort(
+          listen: '203.0.113.10',
+          front: front,
+          held: held,
+          holders: const [],
+          names: ['WWW.example.com'],
+          ownId: _vless,
+        ),
+        isA<SharedPortBehindFront>(),
+      );
+      expect(
+        assessSharedPort(
+          listen: '0.0.0.0',
+          front: front,
+          held: held,
+          holders: const [],
+          names: ['tt.example.net'],
+          ownId: _wild,
+        ),
+        isA<SharedPortBehindFront>(),
+      );
+      final clash =
+          assessSharedPort(
+                listen: '203.0.113.10',
+                front: front,
+                held: held,
+                holders: [
+                  _holder(
+                    '0.0.0.0',
+                    id: _wild,
+                    name: 'Wild TT',
+                    names: ['tt.example.net'],
+                    protocol: 'tt',
+                  ),
+                ],
+                names: ['TT.example.net'],
+                ownId: _vless,
+              )
+              as SharedPortBlocked;
+      expect(clash.reason, SharedPortBlock.sniOverlap);
+      expect(clash.holder, 'Wild TT');
+    });
+
     test('with a front elsewhere, our direct holder still joins', () {
       final partial = TlsFrontState.fromJson({
         ..._state(),

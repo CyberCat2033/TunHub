@@ -247,6 +247,74 @@ void main() {
       expect(find.text(l.frontBehind), findsOneWidget);
       expect(find.text(l.frontChoiceShared), findsNothing);
     });
+
+    testWidgets('editing behind the front keeps 443 without own SNI clash', (
+      tester,
+    ) async {
+      final store = fixtures.MemoryVpn();
+      final vpn = fixtures.controller(store, {});
+      addTearDown(vpn.dispose);
+      final edited = VlessInbound(
+        serverId: 'fixture',
+        spec: {
+          ...fixtures.inbound('fixture', _vlessId).spec,
+          'name': 'VLESS-Evgen',
+          'listen': '203.0.113.10',
+          'port': 443,
+          'sni': 'www.example.com',
+        },
+      );
+      await tester.runAsync(() async {
+        await vpn.load();
+        await vpn.saveInbound(edited);
+        await vpn.saveTt(
+          TrustTunnelEndpoint(
+            serverId: 'fixture',
+            spec: {
+              ...tt.spec(),
+              'id': _ttId,
+              'name': 'Home TT',
+              'listen': '203.0.113.10',
+              'port': 443,
+              'domain': 'vpn.example.com',
+            },
+          ),
+        );
+      });
+      final network = NetworkController(reader: const SampleInventoryReader());
+      addTearDown(network.dispose);
+      final front = _front();
+      await _sized(
+        tester,
+        390,
+        1,
+        InboundForm(
+          serverId: 'fixture',
+          network: network,
+          motion: MotionPreference.off,
+          inbound: edited,
+          heldPorts: const [],
+          sharedPort: sharedPortCheck(
+            controller: vpn,
+            serverId: 'fixture',
+            front: front,
+            held: const [],
+            own: edited.spec,
+          ),
+        ),
+      );
+      final l = _l(tester);
+      expect(find.text(l.frontBlockedSniRouted), findsNothing);
+      expect(find.text(l.frontBehind), findsOneWidget);
+      // Changing SNI to another resource's SNI still blocks 443.
+      await tester.enterText(
+        find.byKey(const ValueKey('vpn-inbound-sni')),
+        'vpn.example.com',
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(l.frontBlockedSni('Home TT')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
   });
 
   group('merge dialog', () {

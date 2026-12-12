@@ -67,6 +67,7 @@ SharedPortCheck sharedPortCheck({
     holders: holders,
     names: names,
     tls: tls,
+    ownId: own?['id'] as String?,
   );
 }
 
@@ -340,6 +341,7 @@ class SharedPortCardNote extends StatelessWidget {
       held: const [],
       holders: holders,
       names: ['${(tt ? spec['domain'] : spec['sni']) ?? ''}'],
+      ownId: spec['id'] as String?,
     );
     return option is SharedPortJoinable || option is SharedPortBehindFront;
   }
