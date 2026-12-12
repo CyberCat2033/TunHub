@@ -6,6 +6,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-12
+
 ### Added
 
 - Client internet egress via Tor (multi-hop): in Server → About → Internet egress, you can now choose “Tor network (multi-hop)” alongside an external VLESS server to route VLESS, TrustTunnel, and AmneziaWG client traffic through a 3-hop Tor circuit on the VPS. The server runner installs `tor` from the official Tor Project apt repository (with pinned GPG key and apt-pinning) into an isolated `tunhub-tor.service`, forwards TCP over Tor `SocksPort`, routes UDP/53 DNS queries through Tor `DNSPort`, drops non-DNS UDP (`blackhole`) so it cannot leak from the server's IP, and keeps relay inbounds exiting directly. The egress card shows active TCP+DNS status, a non-DNS UDP block badge, and a “New circuit” button (`SIGNAL NEWNYM`) with a 10-second cooldown; disabling or rolling back stops and removes the isolated Tor service and restores Xray, TrustTunnel, and firewall rules (runner v125).
