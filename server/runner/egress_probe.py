@@ -28,10 +28,10 @@ def receive(sock, count):
     return data
 
 
-def socks(port, command, host, destination):
-    connection = socket.create_connection(('127.0.0.1', port), timeout=8)
+def socks(port, command, host, destination, timeout=8):
+    connection = socket.create_connection(('127.0.0.1', port), timeout=timeout)
     try:
-        connection.settimeout(8)
+        connection.settimeout(timeout)
         connection.sendall(b'\x05\x01\x00')
         if receive(connection, 2) != b'\x05\x00': raise EgressError('egress_probe_failed')
         encoded = host.encode('idna')
@@ -49,9 +49,9 @@ def socks(port, command, host, destination):
         raise
 
 
-def check(port):
+def _probe_tcp(port, timeout=8):
     started = time.monotonic()
-    connection, _ = socks(port, 1, 'www.gstatic.com', 80)
+    connection, _ = socks(port, 1, 'www.gstatic.com', 80, timeout=timeout)
     with connection:
         connection.sendall(b'GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n')
         status = b''
@@ -61,21 +61,50 @@ def check(port):
             status += part
         if not status.startswith(b'HTTP/1.1 204') and not status.startswith(b'HTTP/1.0 204'):
             raise EgressError('egress_probe_failed')
-    tcp_ms = round((time.monotonic() - started) * 1000)
+    return round((time.monotonic() - started) * 1000)
+
+
+def _dns_query():
+    nonce = secrets.token_bytes(2)
+    return nonce, nonce + b'\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00' + b'\x07example\x03com\x00\x00\x01\x00\x01'
+
+
+def _verify_dns(dns, nonce):
+    if len(dns) < 12 or dns[:2] != nonce or not dns[2] & 0x80 or dns[3] & 15 or dns[6:8] == b'\x00\x00':
+        raise EgressError('egress_probe_failed')
+
+
+def check(port):
+    tcp_ms = _probe_tcp(port, timeout=8)
     connection, bound = socks(port, 3, '0.0.0.0', 0)
     with connection, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         udp.settimeout(8)
-        nonce = secrets.token_bytes(2)
-        query = nonce + b'\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00' + b'\x07example\x03com\x00\x00\x01\x00\x01'
+        nonce, query = _dns_query()
         udp.sendto(b'\x00\x00\x00\x01' + socket.inet_aton('1.1.1.1') + b'\x00\x35' + query,
                    ('127.0.0.1' if bound[0] in ('0.0.0.0', '::') else bound[0], bound[1]))
         reply, _ = udp.recvfrom(4096)
         if len(reply) < 22 or reply[:4] != b'\x00\x00\x00\x01' or reply[4:10] != socket.inet_aton('1.1.1.1') + b'\x00\x35':
             raise EgressError('egress_probe_failed')
-        dns = reply[10:]
-        if dns[:2] != nonce or not dns[2] & 0x80 or dns[3] & 15 or dns[6:8] == b'\x00\x00':
-            raise EgressError('egress_probe_failed')
+        _verify_dns(reply[10:], nonce)
     return dict(tcp=True, udp=True, tcpMs=tcp_ms, checkedAt=time.time())
+
+
+def check_tor(port, tor_dns_port, timeout=20):
+    """Probe Tor egress: TCP via SOCKS and UDP/53 directly against Tor DNSPort
+    (never SOCKS5 UDP ASSOCIATE)."""
+    try:
+        tcp_ms = _probe_tcp(port, timeout=timeout)
+        nonce, query = _dns_query()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.settimeout(timeout)
+            udp.sendto(query, ('127.0.0.1', tor_dns_port))
+            reply, _ = udp.recvfrom(4096)
+            _verify_dns(reply, nonce)
+    except EgressError:
+        raise
+    except (OSError, ValueError):
+        raise EgressError('egress_probe_failed') from None
+    return dict(tcp=True, udp=False, udpDns=True, tcpMs=tcp_ms, checkedAt=time.time())
 
 
 def validate(config):

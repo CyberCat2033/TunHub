@@ -6,6 +6,7 @@ the runner's root-only state directory; events contain stable codes only.
 import copy
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 import time
@@ -13,9 +14,10 @@ import time
 from sysutil import port_available, resolve
 from panel import atomic_file, safe_file
 from vless import canonical, digest, panel_for
-from egress_config import EgressError, parse_link, configure, TAG
+from egress_config import EgressError, parse_link, tor_connection, configure, TAG
 import egress_network as network
 import egress_probe as probe
+import egress_tor as tor
 
 STATE = Path('/var/lib/tunhub-runner/client-egress.json')
 UNIT = Path('/etc/systemd/system/tunhub-client-egress.service')
@@ -37,6 +39,29 @@ def public(info=None):
     if info is None: return dict(enabled=False, observedHash=digest(None))
     result = {k: info[k] for k in ('enabled', 'name', 'host', 'port', 'transport', 'security', 'uri',
                                'socksPort', 'lastCheck', 'phase', 'origin') if k in info}
+    if info.get('enabled'):
+        mode = info.get('mode', 'vless')
+        result['mode'] = mode
+        if mode == 'tor':
+            tor_info = info.get('tor') or {}
+            active = tor.service_active()
+            bootstrapped = 0
+            if active and tor_info.get('controlPort'):
+                try:
+                    bootstrapped = tor.bootstrap_progress(tor_info['controlPort'], timeout=2.0)
+                except EgressError:
+                    bootstrapped = 0
+            changed_at = tor_info.get('circuitChangedAt', 0.0)
+            cooldown = (max(0, int(math.ceil(tor.NEWNYM_COOLDOWN - (time.time() - changed_at))))
+                        if changed_at else 0)
+            result['tor'] = dict(
+                serviceActive=active,
+                bootstrapped=bootstrapped,
+                circuitChangedAt=changed_at,
+                cooldownSec=cooldown,
+                socksPort=tor_info.get('socksPort', 0),
+                dnsPort=tor_info.get('dnsPort', 0),
+            )
     result['observedHash'] = digest(info)
     return result
 
@@ -190,19 +215,26 @@ def origin(value, enabled):
 def decode(req):
     try:
         p = json.loads(req['payload'])
-        if set(p) - {'origin'} != {'panelId', 'enabled', 'uri', 'socksPort', 'observedHash'}: raise ValueError()
+        if set(p) - {'origin', 'mode'} != {'panelId', 'enabled', 'uri', 'socksPort', 'observedHash'}: raise ValueError()
         if type(p['enabled']) is not bool or type(p['socksPort']) is not int: raise ValueError()
         if p['socksPort'] != 0 and not 1024 <= p['socksPort'] <= 65535: raise ValueError()
         if not isinstance(p['uri'], str) or len(p['uri']) > 16384: raise ValueError()
+        mode = p.get('mode', 'vless')
+        if mode not in ('vless', 'tor'): raise ValueError()
         from tt_common import identifier
         identifier(p['panelId'])
-        if p['enabled']: parse_link(p['uri'])
+        if p['enabled']:
+            if mode == 'tor':
+                if p['uri'] != '' or 'origin' in p: raise ValueError()
+            else:
+                parse_link(p['uri'])
         if 'origin' in p: origin(p['origin'], p['enabled'])
+        p['mode'] = mode
         return p
     except (ValueError, TypeError, KeyError): raise EgressError() from None
 
 
-def prepare(store, req):
+def prepare(store, req, tor_ports=None):
     p = decode(req)
     old = load()
     if p['observedHash'] != digest(old) or old and old['panelId'] != p['panelId']:
@@ -211,14 +243,31 @@ def prepare(store, req):
     api = panel_for(store, p['panelId'])
     template, test_url = read_template(api)
     resources = inventory(store)
-    connection = parse_link(p['uri']) if p['enabled'] else None
+    mode = p['mode']
     socks_port = old['socksPort'] if old and old.get('enabled') else choose_port(p['socksPort']) if p['enabled'] else 1080
     # Reconfiguration keeps the existing private listener, avoiding a window
     # where TT points at a port no longer served by the panel.
     if old and old.get('enabled') and p['socksPort'] not in (0, socks_port):
         raise EgressError('egress_port_busy')
     transparent_port = old['transparentPort'] if old and old.get('enabled') else choose_port(0, [socks_port])
-    if connection:
+    tor_cfg = None
+    if not p['enabled']:
+        connection = None
+    elif mode == 'tor':
+        tor.check_platform()
+        if tor_ports is not None:
+            tor_socks, tor_dns, tor_ctrl = tor_ports
+        elif old and old.get('enabled') and old.get('mode') == 'tor' and old.get('tor'):
+            old_tor = old['tor']
+            tor_socks, tor_dns, tor_ctrl = old_tor['socksPort'], old_tor['dnsPort'], old_tor['controlPort']
+        else:
+            tor_socks, tor_dns, tor_ctrl = tor.choose_ports((socks_port, transparent_port))
+        network.check_reservations(bool(old and old.get('enabled')))
+        connection = tor_connection(tor_socks, tor_dns)
+        old_changed = (old.get('tor') or {}).get('circuitChangedAt', 0.0) if (old and old.get('mode') == 'tor') else 0.0
+        tor_cfg = dict(socksPort=tor_socks, dnsPort=tor_dns, controlPort=tor_ctrl, circuitChangedAt=old_changed)
+    else:
+        connection = parse_link(p['uri'])
         addresses = resolve(connection['host'], connection['port'])
         if addresses is None:  # Unresolvable, or the resolver did not answer in time.
             raise EgressError('egress_probe_failed')
@@ -246,9 +295,16 @@ def prepare(store, req):
         changes.append({**item, 'after': forward(socks_port) if connection else original[path]})
     info = dict(enabled=bool(connection), panelId=p['panelId'], socksPort=socks_port,
                 transparentPort=transparent_port, interfaces=resources['interfaces'],
-                ttOriginal=original if connection else {}, owned=owned, phase='applying', uri=p['uri'] if connection else '',
+                ttOriginal=original if connection else {}, owned=owned, phase='applying',
+                uri=p['uri'] if (connection and mode == 'vless') else '',
                 previousInterfaces=(old or {}).get('interfaces', []))
-    if connection: info.update({k: connection[k] for k in ('name', 'host', 'port', 'transport', 'security')})
+    if connection:
+        info['mode'] = mode
+        if mode == 'tor':
+            info['name'] = 'Tor'
+            info['tor'] = tor_cfg
+        else:
+            info.update({k: connection[k] for k in ('name', 'host', 'port', 'transport', 'security')})
     if 'origin' in p: info['origin'] = p['origin']
     plan = dict(before=template, after=desired, testUrl=test_url, old=old, new=info, tt=changes,
                 requestHash=digest(req['payload']))
@@ -340,17 +396,30 @@ class EgressApply:
     def rollback(self):
         value = self.read()
         if value.get('rolledBack'): return
+        old = value.get('old')
+        old_is_tor = bool(old and old.get('enabled') and old.get('mode') == 'tor')
+        new_is_tor = bool(value['new'].get('enabled') and value['new'].get('mode') == 'tor')
         # Nothing was changed before step 1 began: no template write, no Xray
         # restart, no route change (as RelayApply). An intent written before
         # the start was recorded ('tracksStart' absent) is restored in full.
         if value.get('tracksStart') and not value.get('started'):
+            if value.get('torStarted') and not old_is_tor:
+                tor.stop_and_clean()
             self.mark(value, 'rolledBack')
             return
         # Restore/remove TPROXY network rules BEFORE disabling TPROXY in Xray
         # so AWG traffic cannot fall into a permanent blackhole if Xray or TT fails.
-        restored = value['old'] or dict(enabled=False, panelId=value['new']['panelId'], phase='applied',
-                                      interfaces=value['new']['interfaces'], transparentPort=value['new']['transparentPort'])
+        restored = old or dict(enabled=False, panelId=value['new']['panelId'], phase='applied',
+                               interfaces=value['new']['interfaces'], transparentPort=value['new']['transparentPort'])
         first_error = None
+        if old_is_tor:
+            try:
+                old_tor = old['tor']
+                if not tor.service_active():
+                    tor.start(old_tor['socksPort'], old_tor['dnsPort'], old_tor['controlPort'])
+            except Exception as error:
+                if first_error is None:
+                    first_error = error
         try:
             save(restored)
         except Exception as error:
@@ -373,6 +442,12 @@ class EgressApply:
             except Exception as error:
                 if first_error is None:
                     first_error = error
+        if new_is_tor and not old_is_tor:
+            try:
+                tor.stop_and_clean()
+            except Exception as error:
+                if first_error is None:
+                    first_error = error
         if first_error is not None:
             raise first_error
         self.mark(value, 'rolledBack')
@@ -382,10 +457,39 @@ class EgressApply:
             if not self.path.exists():
                 value = prepare(self.store, self.req)
                 if value['fingerprint'] != self.req['fingerprint']: raise EgressError('egress_conflict')
+                old = value.get('old')
+                old_is_tor = bool(old and old.get('enabled') and old.get('mode') == 'tor')
+                tor_ports = None
+                tor_started = False
                 if value['new']['enabled']:
-                    value['new']['lastCheck'] = probe.outbound(parse_link(value['new']['uri']), self.store.directory)
+                    if value['new'].get('mode') == 'tor':
+                        tor_cfg = value['new']['tor']
+                        tor_ports = (tor_cfg['socksPort'], tor_cfg['dnsPort'], tor_cfg['controlPort'])
+                        if not (tor.TOR_BIN.is_file() and tor.SOURCES.is_file()):
+                            with self.store.db:
+                                self.store.event(self.req['id'], 'egress_tor_installing', 0, 3)
+                        tor.install(self.req['id'])
+                        try:
+                            tor.start(*tor_ports)
+                            tor_started = True
+                            with self.store.db:
+                                self.store.event(self.req['id'], 'egress_tor_bootstrapping', 0, 3)
+                            tor.wait_bootstrap(tor_cfg['controlPort'])
+                            value['new']['lastCheck'] = probe.check_tor(tor_cfg['socksPort'], tor_cfg['dnsPort'])
+                            tor_cfg['circuitChangedAt'] = time.time()
+                        except Exception:
+                            if tor_started and not old_is_tor:
+                                try: tor.stop_and_clean()
+                                except Exception: pass
+                            raise
+                        value['torStarted'] = tor_started
+                    else:
+                        value['new']['lastCheck'] = probe.outbound(parse_link(value['new']['uri']), self.store.directory)
                 # Recheck after the network probe, immediately before saving intent.
-                if prepare(self.store, self.req)['fingerprint'] != self.req['fingerprint']:
+                if prepare(self.store, self.req, tor_ports=tor_ports)['fingerprint'] != self.req['fingerprint']:
+                    if tor_started and not old_is_tor:
+                        try: tor.stop_and_clean()
+                        except Exception: pass
                     raise EgressError('egress_conflict')
                 value['tracksStart'] = True
                 atomic_file(self.path, canonical(value).encode())
@@ -408,7 +512,18 @@ class EgressApply:
             info = value['new']
             if info['enabled']:
                 verify_clients(self.store, info)
-                info['lastCheck'] = probe.check(info['socksPort'])
+                if info.get('mode') == 'tor':
+                    tor_cfg = info['tor']
+                    if not tor.service_active():
+                        raise EgressError('egress_tor_service_failed')
+                    if tor.bootstrap_progress(tor_cfg['controlPort']) < 100:
+                        raise EgressError('egress_tor_bootstrap_timeout')
+                    info['lastCheck'] = probe.check_tor(info['socksPort'], tor_cfg['dnsPort'])
+                else:
+                    info['lastCheck'] = probe.check(info['socksPort'])
+            old = value.get('old')
+            if old and old.get('enabled') and old.get('mode') == 'tor' and not (info['enabled'] and info.get('mode') == 'tor'):
+                tor.stop_and_clean()
             info['phase'] = 'applied'
             with network.state_lock(STATE):
                 current = load()
@@ -426,14 +541,28 @@ def check(store, panel_id):
         raise EgressError('egress_conflict')
     api = panel_for(store, panel_id)
     template, _ = read_template(api)
+    mode = info.get('mode', 'vless')
     # The rules must be as applying the exit now would leave them: a panel
     # edit since may route client traffic past it (a direct rule ahead), or
     # leave a copy of a blocking rule stale. Applying again repairs both.
-    wanted, _ = configure(template, parse_link(info['uri']), info['socksPort'], info['transparentPort'],
+    if mode == 'tor':
+        tor_cfg = info.get('tor') or {}
+        connection = tor_connection(tor_cfg['socksPort'], tor_cfg['dnsPort'])
+    else:
+        connection = parse_link(info['uri'])
+    wanted, _ = configure(template, connection, info['socksPort'], info['transparentPort'],
                           info['owned'], relay_routes(api, panel_id))
     if wanted['routing']['rules'] != template['routing']['rules']: raise EgressError('egress_conflict')
     verify_clients(store, info)
-    checked = probe.check(info['socksPort'])
+    if mode == 'tor':
+        tor_cfg = info['tor']
+        if not tor.service_active():
+            raise EgressError('egress_tor_service_failed')
+        if tor.bootstrap_progress(tor_cfg['controlPort']) < 100:
+            raise EgressError('egress_tor_bootstrap_timeout')
+        checked = probe.check_tor(info['socksPort'], tor_cfg['dnsPort'])
+    else:
+        checked = probe.check(info['socksPort'])
     with network.state_lock(STATE):
         current = load()
         if not current or not current.get('enabled') or current['panelId'] != panel_id or current['phase'] != 'applied':
@@ -441,3 +570,18 @@ def check(store, panel_id):
         current['lastCheck'] = checked
         atomic_file(STATE, canonical(current).encode())
         return public(current)
+
+
+def newnym():
+    with network.state_lock(STATE):
+        info = load()
+        if (not info or not info.get('enabled') or info.get('phase') != 'applied'
+                or info.get('mode') != 'tor' or not info.get('tor')):
+            raise EgressError('egress_conflict')
+        tor_cfg = info['tor']
+        if not tor.service_active():
+            raise EgressError('egress_tor_service_failed')
+        changed_at = tor.newnym(tor_cfg['controlPort'], tor_cfg.get('circuitChangedAt', 0.0))
+        tor_cfg['circuitChangedAt'] = changed_at
+        atomic_file(STATE, canonical(info).encode())
+        return public(info)

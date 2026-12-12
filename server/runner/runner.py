@@ -797,10 +797,11 @@ class Store:
                 return self.response(error.code)
             except Exception:
                 return self.response('failed')
-        if action in ('egress_state', 'egress_plan', 'egress_check', 'egress_access_plan', 'egress_access_read',
-                      'egress_access_link'):
+        if action in ('egress_state', 'egress_plan', 'egress_check', 'egress_tor_newnym', 'egress_access_plan',
+                      'egress_access_read', 'egress_access_link'):
             import client_egress as egress
-            if action == 'egress_check' and self.db.execute("SELECT 1 FROM jobs WHERE status IN ('planned','running')").fetchone():
+            if action in ('egress_check', 'egress_tor_newnym') and self.db.execute(
+                    "SELECT 1 FROM jobs WHERE status IN ('planned','running')").fetchone():
                 return self.response('busy')
             try:
                 import egress_access
@@ -809,9 +810,12 @@ class Store:
                 elif action == 'egress_access_link': result = egress_access.current_link(self, req)
                 elif action == 'egress_state': result = egress.public()
                 elif action == 'egress_plan': result = egress.plan(self, req)
+                elif action == 'egress_tor_newnym': result = egress.newnym()
                 else: result = egress.check(self, req['id'])
                 return {**self.response('ok'), 'egress': result}
             except egress.EgressError as error:
+                if error.code == 'egress_tor_newnym_cooldown':
+                    return {**self.response(error.code), 'egress': egress.public()}
                 return self.response(error.code)
             except Exception:
                 return self.response('egress_failed')

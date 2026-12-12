@@ -19,7 +19,8 @@ from contract import SCHEMA
 from vless import VlessError, canonical, digest, panel_for
 from panel import atomic_file, safe_file
 from observed_inbounds import object_field
-from egress_config import EgressError, TAG as EGRESS_TAG, TAGS as EGRESS_TAGS, RELAY, RELAY_PREFIX, relay_rule
+from egress_config import (EgressError, TAG as EGRESS_TAG, TAGS as EGRESS_TAGS,
+                           OUTBOUND_TAGS as EGRESS_OUTBOUND_TAGS, RELAY, RELAY_PREFIX, relay_rule)
 import egress_access as access
 
 STATE = Path('/var/lib/tunhub-runner/relay-inbounds.json')
@@ -119,7 +120,8 @@ def configure(template, key, remove=None, add=None, last=False):
     if add is not None:
         if ours(add): raise RelayError('relay_conflict')
         index = next((i for i, x in enumerate(rules)
-                      if x.get('outboundTag') == EGRESS_TAG or x.get('balancerTag') == EGRESS_TAG), len(rules))
+                      if x.get('outboundTag') in EGRESS_OUTBOUND_TAGS
+                      or x.get('balancerTag') in EGRESS_OUTBOUND_TAGS), len(rules))
         rules.insert(index, rule(add, key))
         if not found: outbounds.append(copy.deepcopy(OUTBOUND))
     elif last:

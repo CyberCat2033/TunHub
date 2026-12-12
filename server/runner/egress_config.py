@@ -10,7 +10,10 @@ TAG = 'tunhub-client-egress'
 SOCKS = TAG + '-socks'
 TUN4 = TAG + '-awg4'
 TUN6 = TAG + '-awg6'
-TAGS = {TAG, SOCKS, TUN4, TUN6}
+TOR_DNS = TAG + '-tor-dns'
+BLACKHOLE = TAG + '-blackhole'
+OUTBOUND_TAGS = {TAG, TOR_DNS, BLACKHOLE}
+TAGS = {TAG, SOCKS, TUN4, TUN6, TOR_DNS, BLACKHOLE}
 # Our copies of the panel's blocking and API rules ahead of the egress rule,
 # numbered: Xray refuses a repeated ruleTag.
 COPY = TAG + '-copy-'
@@ -102,6 +105,38 @@ def parse_link(value):
         raise EgressError() from None
 
 
+def tor_connection(socks_port, dns_port):
+    """Outbounds and routing rules for 3-hop Tor egress: UDP/53 -> Tor DNSPort,
+    all TCP (including TCP/53) -> Tor SocksPort, all other UDP -> blackhole."""
+    outbounds = [
+        dict(tag=TAG, protocol='socks',
+             settings=dict(servers=[dict(address='127.0.0.1', port=socks_port)])),
+        dict(tag=TOR_DNS, protocol='freedom',
+             settings=dict(redirect='127.0.0.1:' + str(dns_port))),
+        dict(tag=BLACKHOLE, protocol='blackhole',
+             settings=dict(response=dict(type='none'))),
+    ]
+    rules = [
+        dict(type='field', network='udp', port='53', outboundTag=TOR_DNS),
+        dict(type='field', network='tcp', outboundTag=TAG),
+        dict(type='field', network='udp', outboundTag=BLACKHOLE),
+    ]
+    return dict(mode='tor', outbounds=outbounds, rules=rules, name='Tor')
+
+
+def is_tor_dns_rule(item):
+    return item == dict(type='field', network='udp', port='53', outboundTag=TOR_DNS)
+
+
+def is_tor_dns_outbound(item):
+    if not isinstance(item, dict) or item.get('tag') != TOR_DNS or item.get('protocol') != 'freedom':
+        return False
+    settings = item.get('settings')
+    if not isinstance(settings, dict) or set(settings) != {'redirect'}:
+        return False
+    return isinstance(settings['redirect'], str) and re.fullmatch(r'127\.0\.0\.1:[0-9]{1,5}', settings['redirect']) is not None
+
+
 def service_inbounds(socks_port, transparent_port):
     return [dict(tag=SOCKS, listen='127.0.0.1', port=socks_port, protocol='socks',
                  settings=dict(auth='noauth', udp=True, ip='127.0.0.1')),
@@ -159,10 +194,13 @@ def copied(template, item):
 
 def direct_rules(template):
     """Rules ahead of the egress rule that may send client traffic straight
-    out of this server; relay service clients are the only intended exception."""
+    out of this server; relay service clients and Tor UDP/53 redirect are the only exceptions."""
     rules = template.get('routing', {}).get('rules', [])
     index = next((i for i, x in enumerate(rules) if x.get('outboundTag') == TAG), len(rules))
-    return [x for x in rules[:index] if not is_relay_rule(x) and outcomes(template, x) & (DIRECT | {None})]
+    tor_dns_ok = any(is_tor_dns_outbound(x) for x in template.get('outbounds', []))
+    return [x for x in rules[:index]
+            if not is_relay_rule(x) and not (tor_dns_ok and is_tor_dns_rule(x))
+            and outcomes(template, x) & (DIRECT | {None})]
 
 
 def remove_owned(template, owned):
@@ -181,7 +219,7 @@ def remove_owned(template, owned):
         if rules.count(item) != 1: raise EgressError('egress_conflict')
         rules.remove(item)
     rules[:] = [x for x in rules if not is_copy(x)]
-    if any(x.get('outboundTag') == TAG or x.get('balancerTag') == TAG for x in rules):
+    if any(x.get('outboundTag') in OUTBOUND_TAGS or x.get('balancerTag') in OUTBOUND_TAGS for x in rules):
         raise EgressError('egress_conflict')
     return result
 
@@ -205,9 +243,10 @@ def configure(template, connection, socks_port, transparent_port, previous=None,
     for tag, email in (relays or {}).items():
         rules[:] = [relay_rule(tag, email) if x == relay_rule(tag) else x for x in rules]
     inbounds = service_inbounds(socks_port, transparent_port)
-    rule = dict(type='field', network='tcp,udp', outboundTag=TAG)
+    outbounds = connection['outbounds'] if 'outbounds' in connection else [connection['outbound']]
+    egress_rules = connection['rules'] if 'rules' in connection else [dict(type='field', network='tcp,udp', outboundTag=TAG)]
     result.setdefault('inbounds', []).extend(inbounds)
-    result.setdefault('outbounds', []).append(connection['outbound'])
+    result.setdefault('outbounds', []).extend(outbounds)
     routes = [x for x in rules if is_relay_rule(x)]
     rules[:] = [x for x in rules if not is_relay_rule(x)]
     index = next((i for i, x in enumerate(rules) if not copied(result, x)), len(rules))
@@ -216,7 +255,7 @@ def configure(template, connection, socks_port, transparent_port, previous=None,
         item = {k: v for k, v in item.items() if k != 'ruleTag'}
         if copied(result, item) and item not in copies: copies.append(item)
     copies = [dict(x, ruleTag=COPY + str(i)) for i, x in enumerate(copies, 1)]
-    rules[index:index] = [*copies, *routes, rule]
+    rules[index:index] = [*copies, *routes, *egress_rules]
     if direct_rules(result): raise EgressError('egress_conflict')
-    owned = copy.deepcopy(dict(inbounds=inbounds, outbounds=[connection['outbound']], rules=[*copies, rule]))
+    owned = copy.deepcopy(dict(inbounds=inbounds, outbounds=outbounds, rules=[*copies, *egress_rules]))
     return result, owned
