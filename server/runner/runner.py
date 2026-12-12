@@ -1799,6 +1799,11 @@ def daemon(directory=STATE):
                 recover_deadmen(store)
             except Exception as error:
                 sys.stderr.write(f'[runner] deadman recovery skipped: {type(error).__name__}\n')
+            try:
+                import tt_certificates
+                tt_certificates.sync_timer()
+            except Exception as error:
+                sys.stderr.write(f'[runner] tt timer sync skipped: {type(error).__name__}\n')
             import traffic
             try:
                 import ssh_guard

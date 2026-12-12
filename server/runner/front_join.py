@@ -151,7 +151,9 @@ def plan(protocol, found, others, taken, ids):
             ports[e['id']] = current[e['id']][1]['port'] if e['id'] in current else front.allocate(e['id'], taken)
             taken.add(ports[e['id']])
         # A new front holds port 80 too: ACME of TT certificates goes through it.
-        acme = front.allocate('acme', taken) if state is None else state['acmePort']
+        acme = (front.allocate('acme', taken)
+                if state is None or (state['http'] and not state.get('acmePort'))
+                else state['acmePort'])
     dropped = set(ids) | {e['id'] for e in extra}
     groups = [dict(g, routes=[r for r in g['routes'] if r['id'] not in dropped])
               for g in copy.deepcopy((state or {}).get('groups', []))]
@@ -180,7 +182,8 @@ def plan(protocol, found, others, taken, ids):
                           for e in extra if e['id'] in place])
     with errors(protocol):
         decoded = front.decode(json.dumps(request))
-        value['changed'] = state is None or canonical(decoded['groups']) != canonical(state['groups'])
+        value['changed'] = (state is None or canonical(decoded['groups']) != canonical(state['groups'])
+                            or decoded['acmePort'] != state['acmePort'])
         if value['changed']:
             installed = front.version()
             if installed is not None and installed < front.MINIMUM:

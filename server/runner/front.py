@@ -942,10 +942,16 @@ def plan_value(store, p, job_id=None):
     else:
         found = addresses()
         groups = desired(p, found, listeners())
+        acme = p['acmePort']
+        if p['http'] and not acme:
+            taken = {r['port'] for g in p['groups'] for r in g['routes']} | {
+                e['port'] for e in (old or {}).get('runtime', [])}
+            acme = (old['acmePort'] if old and old.get('acmePort') and old['acmePort'] not in taken
+                    else allocate('acme', taken))
         value = dict(enabled=True, old=old, groups=groups, install=current is None,
-                     http=p['http'], acmePort=p['acmePort'], new=state_for(p, groups))
+                     http=p['http'], acmePort=acme, new=state_for(dict(p, acmePort=acme), groups))
     value['fingerprint'] = digest(dict(payload=p, old=old, groups=value['groups'], install=value['install'],
-                                       returns=value.get('returns')))
+                                       acmePort=value.get('acmePort'), returns=value.get('returns')))
     return value
 
 

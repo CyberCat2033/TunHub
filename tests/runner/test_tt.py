@@ -423,6 +423,29 @@ class CertificateTimerTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 'tt_conflict')
             self.assertEqual((self.units / 'tunhub-tt-certificates.service').read_bytes(), data)
 
+    def test_sync_timer_refreshes_older_unit_and_wakes_port_busy_retry(self):
+        with tempfile.TemporaryDirectory() as cert_dir:
+            record = Path(cert_dir) / ('a' * 32) / 'record.json'
+            record.parent.mkdir()
+            record.write_text(json.dumps(dict(id='a' * 32, error='tt_acme_port_busy')))
+            with patch.object(cert, 'CERT_ROOT', Path(cert_dir)):
+                (self.units / 'tunhub-tt-certificates.service').write_bytes(self.by(112))
+                with patch.object(cert, 'run') as run:
+                    cert.sync_timer()
+                self.assertEqual((self.units / 'tunhub-tt-certificates.service').read_bytes(), self.service)
+                self.assertIn(call(['/usr/bin/systemctl', 'start', '--no-block', 'tunhub-tt-certificates.service'],
+                                   check=False), run.call_args_list)
+                # Up-to-date or non-managed units do nothing.
+                with patch.object(cert, 'run') as run:
+                    cert.sync_timer()
+                run.assert_not_called()
+                edited = b'[Service]\nExecStart=/bin/true\n'
+                (self.units / 'tunhub-tt-certificates.service').write_bytes(edited)
+                with patch.object(cert, 'run') as run:
+                    cert.sync_timer()
+                run.assert_not_called()
+                self.assertEqual((self.units / 'tunhub-tt-certificates.service').read_bytes(), edited)
+
 
 class VerifyServiceTests(unittest.TestCase):
     def test_private_ca_without_strict_extensions_is_accepted(self):
@@ -876,6 +899,33 @@ class CertificateWatchTests(unittest.TestCase):
             record['renewFailures'] = 12
             cert.check(record, record['renewRetryAt'])
             self.assertEqual(record['renewRetryAt'] - record['lastCheck'], 86400)
+
+    def test_port_busy_renewal_recovers_as_soon_as_front_or_port_80_is_ready(self):
+        spec = dict(self.spec, mode='acme')
+        record = dict(id=self.cid, mode='acme', spec=spec, domain='vpn.example.com',
+                      renewError='tt_acme_port_busy', error='tt_acme_port_busy',
+                      renewFailures=2, renewRetryAt=2000000.0)
+        now = 1000000.0
+        # Still busy (no front ACME route and port 80 unavailable): keeps backoff.
+        with patch.object(cert, 'acme_port', return_value=None), \
+                patch.object(cert, 'acme_planned', return_value=None), \
+                patch.object(cert, 'available', return_value=False), \
+                patch.object(cert, 'issue') as issue, \
+                patch.object(cert, 'activate'):
+            cert.check(dict(record), now)
+        issue.assert_not_called()
+        # Shared front can now take ACME: ensures acmePort and clears error without waiting for renewRetryAt.
+        saved = dict(record)
+        with patch.object(cert, 'acme_port', side_effect=[None, None, 20080]), \
+                patch.object(cert, 'acme_planned', return_value=20080), \
+                patch.object(cert, 'acme_ensure', return_value=20080) as ensure, \
+                patch.object(cert, 'issue') as issue, \
+                patch.object(cert, 'activate'):
+            cert.check(saved, now)
+        ensure.assert_called_once_with('watch-' + self.cid[:16])
+        issue.assert_called_once_with(spec, renew=True)
+        self.assertIsNone(saved['error'])
+        self.assertNotIn('renewRetryAt', saved)
 
 
 class ExternalEditRecoveryTests(unittest.TestCase):

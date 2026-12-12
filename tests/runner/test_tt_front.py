@@ -545,6 +545,54 @@ class AcmeThroughFrontTests(unittest.TestCase):
         self.assertTrue(cert.acme_request(state)['acmePort'])
         self.assertIsNone(cert.acme_request(self.state()))
 
+    def test_enable_front_and_join_allocate_acme_port_when_http_has_zero(self):
+        import tempfile
+        import front_join
+        from runner import Store
+        with tempfile.TemporaryDirectory() as d:
+            import test_front
+            root = Path(d)
+            (root / 'state').mkdir()
+            (root / 'unit').mkdir()
+            etc = root / 'etc'
+            store = Store(root / 'state')
+            system = test_front.System()
+            patches = [patch.object(front, name, value) for name, value in (
+                ('ROOT', etc), ('CONFIG', etc / 'haproxy.cfg'), ('MAPS', etc / 'maps'),
+                ('STUB', etc / 'stub.http'), ('UNIT', root / 'unit' / front.UNIT_NAME),
+                ('STATE', root / 'state' / 'front.json'), ('LOCK', root / 'state' / 'front.lock'),
+                ('SETTLE', 0), ('systemctl', system.systemctl), ('admin', system.admin),
+                ('listeners', system.listeners), ('port_available', system.available),
+                ('addresses', lambda: [A]), ('version', lambda: (2, 0)),
+                ('install', system.install), ('check_config', system.check))]
+            for p in patches:
+                p.start()
+            try:
+                # 1. front_apply with http=True, acmePort=0 (as sent by enablePayload()) allocates an ACME port.
+                payload = test_front.payload(http=True, acme=0)
+                planned = store.request(dict(version=1, action='front_plan', payload=json.dumps(payload)))
+                self.assertEqual(planned['code'], 'ok')
+                req = dict(version=1, action='submit', id='e' * 32, kind='front_apply', count=5, interval=1,
+                           payload=json.dumps(payload), fingerprint=planned['front']['fingerprint'])
+                self.assertEqual(store.request(req)['code'], 'ok')
+                for _ in range(8):
+                    store.tick()
+                state = front.load()
+                self.assertTrue(state['http'] and state['acmePort'] > 0)
+                self.assertEqual(cert.acme_port(state), state['acmePort'])
+                # 2. A legacy front.json with http=True and acmePort=0 is also healed by front_join.plan.
+                front.save(dict(state, acmePort=0))
+                joined = front_join.plan(
+                    tt_front.TT,
+                    [front_join.entry(T1, 'tt', A, 443, True, False, None, ('tt', ['tt.example']))],
+                    lambda: [], set(), {T1})
+                self.assertTrue(joined['changed'])
+                self.assertTrue(joined['new']['acmePort'] > 0)
+            finally:
+                for p in reversed(patches):
+                    p.stop()
+                store.close()
+
 
 if __name__ == '__main__':
     unittest.main()

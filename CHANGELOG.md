@@ -6,6 +6,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- TrustTunnel ACME certificate renewal and issuance with Shared port 443: enabling Shared port 443 from Server → About (`http=True, acmePort=0`) now allocates an internal ACME loopback port on the server so port 80 forwards `/.well-known/acme-challenge/` to Certbot instead of blocking it as a busy port; joining an existing front with `acmePort=0` heals it as well; the runner daemon upgrades `tunhub-tt-certificates.service` to the current runner version on startup; and the certificate watcher ensures the front's ACME route before renewal and retries `tt_acme_port_busy` promptly once port 80 or the shared port can carry ACME (runner v128).
+
 ## [1.0.2] - 2026-12-12
 
 ### Added

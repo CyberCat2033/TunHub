@@ -526,6 +526,24 @@ def install_timer():
     run(['/usr/bin/systemctl', 'enable', '--now', 'tunhub-tt-certificates.timer'])
 
 
+def sync_timer():
+    """Refresh our systemd unit when an earlier runner wrote it, and wake up
+    a stuck port-80 retry right away."""
+    items = records()
+    if not items:
+        return
+    service = UNITS / 'tunhub-tt-certificates.service'
+    source = timer_sources()['tunhub-tt-certificates.service']
+    current = read(service) if service.exists() else None
+    if current == source:
+        return
+    if current is not None and not managed_unit(current, source):
+        return
+    install_timer()
+    if any(r.get('error') == 'tt_acme_port_busy' for r in items):
+        run(['/usr/bin/systemctl', 'start', '--no-block', 'tunhub-tt-certificates.service'], check=False)
+
+
 LOG_BACKUPS = 10  # Certbot's default of 1000 rotated logs grew with every 12-hour renewal.
 
 
@@ -583,7 +601,11 @@ def acme_request(state):
     if acme_port(state) is not None:
         return None
     import front
-    acme = state['acmePort'] or front.allocate('acme', {route['port'] for _, route in front.backends(state).values()})
+    taken = ({route['port'] for _, route in front.backends(state).values()}
+             | {e['port'] for e in state.get('runtime', [])})
+    acme = (state['acmePort']
+            if state.get('acmePort') and state['acmePort'] not in taken
+            else front.allocate('acme', taken))
     return dict(http=True, acmePort=acme, groups=state['groups'])
 
 
@@ -803,8 +825,15 @@ def check(r, now=None):
     once per attempt; an unchanged valid pair costs a few stat() calls."""
     now = time.time() if now is None else now
     try:
-        if r['mode'] == 'acme' and now - r.get('lastRenewal', 0) >= 43200 and now >= r.get('renewRetryAt', 0):
+        due = now - r.get('lastRenewal', 0) >= 43200
+        # A local port-80 block never reached Let's Encrypt; retry once the
+        # shared front or port 80 can carry ACME instead of waiting up to 24 h.
+        port_ready = (r.get('renewError') == 'tt_acme_port_busy'
+                      and (acme_port() is not None or acme_planned() is not None or available('0.0.0.0', 80)))
+        if r['mode'] == 'acme' and due and (now >= r.get('renewRetryAt', 0) or port_ready):
             try:
+                if acme_port() is None and acme_planned() is not None:
+                    acme_ensure('watch-' + r['id'][:16])
                 issue(r['spec'], renew=True)
             except Exception as e:
                 # Let's Encrypt limits failed validations: never retry each minute.
