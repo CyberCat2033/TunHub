@@ -342,9 +342,10 @@ def reconfigure(protocol, job_id, change):
         if canonical(dict(new, runtime=None)) == canonical(dict(state, runtime=None)):
             return None
         old = front.snapshot()
+        unit_changed = [False]
         try:
-            front.install_state(new, job_id)
-            front.start_or_reload(False)
+            front.install_state(new, job_id, lambda: unit_changed.__setitem__(0, True))
+            front.start_or_reload(unit_changed[0])
             front.confirm()
         except front.FrontError:
             front.restore(old)

@@ -208,5 +208,53 @@ class PanelTests(unittest.TestCase):
             self.assertEqual(xray_status(value), {})
         self.assertEqual(xray_status(dict(xray=dict(state='running'))), dict(state='running'))
 
+    def test_configure_writes_web_base_path_to_db_without_cli_secret(self):
+        import sqlite3
+        import panel
+        db_dir = self.root / 'etc_x_ui'
+        db_dir.mkdir()
+        db_path = db_dir / 'x-ui.db'
+        con = sqlite3.connect(str(db_path))
+        con.execute('CREATE TABLE settings (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT, value TEXT)')
+        con.execute("INSERT INTO settings (key, value) VALUES ('webBasePath', '/')")
+        con.commit()
+        con.close()
+
+        installer = PanelInstaller(self.store, request())
+        secret_path = '/secret_base_path_xyz/'
+        access = dict(port=2053, basePath=secret_path, username='u', password='p')
+        commands = []
+        observed_db_path_at_boot = []
+
+        def fake_command(argv, **kw):
+            commands.append(list(argv))
+            return b''
+
+        def fake_systemctl(action, *args, **kw):
+            if action == 'start' and panel.BOOT_UNIT.name in args:
+                c = sqlite3.connect(str(db_path))
+                row = c.execute("SELECT value FROM settings WHERE key='webBasePath'").fetchone()
+                c.close()
+                observed_db_path_at_boot.append(row[0] if row else None)
+            if action == 'show':
+                return b'1234\n'
+            return b''
+
+        with patch.object(installer, 'assert_owned'), \
+                patch('panel.DATABASE', db_dir), \
+                patch('panel.BOOT_UNIT', self.root / 'tunhub-x-ui-bootstrap.service'), \
+                patch('panel.access_for', return_value=access), \
+                patch('panel.safe_file'), \
+                patch('panel.command', side_effect=fake_command), \
+                patch('panel.systemctl', side_effect=fake_systemctl), \
+                patch('panel.run', return_value=type('R', (), {'returncode': 0})()):
+            installer.configure()
+
+        # Secret basePath must NEVER appear in any subprocess argv (/proc/<pid>/cmdline).
+        for argv in commands:
+            self.assertNotIn(secret_path, argv)
+        # x-ui.db must already contain the secret webBasePath before BOOT_UNIT starts.
+        self.assertEqual(observed_db_path_at_boot, [secret_path])
+
 
 if __name__ == '__main__': unittest.main()

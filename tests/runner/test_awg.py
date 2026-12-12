@@ -204,6 +204,45 @@ class NativeApplyTests(unittest.TestCase):
             awg.create_key(key, in_use=True)  # Records exist: fail closed.
         self.assertEqual(key.read_bytes(), b'\x00' * 7)
 
+    def test_rollback_does_not_restart_disabled_resource(self):
+        import base64
+        p = payload()
+        p['resources'][0]['enabled'] = False
+        self.assertEqual(self.submit(p, 1), 'succeeded')
+        rid = p['resources'][0]['id']
+        conf, net = awg.paths(rid)
+        unit = 'tunhub-awg@' + awg.name_for(rid) + '.service'
+        saved = awg.owned(self.store)[rid]
+        self.assertFalse(self.host.active)
+        self.host.calls.clear()
+        req = dict(version=1, action='submit', kind='awg_apply', id='9' * 32, count=3, interval=1,
+                   payload=json.dumps(p), fingerprint='a' * 64)
+        task = awg.AwgApply(self.store, req)
+        backup_path = self.store.directory / ('awg-backup-' + req['id'] + '.json')
+        b64_files = [
+            base64.b64encode(conf.read_bytes()).decode('ascii') if conf.exists() else None,
+            base64.b64encode(net.read_bytes()).decode('ascii') if net.exists() else None,
+        ]
+        backup_path.write_text(json.dumps(dict(
+            resources={rid: saved},
+            files={rid: b64_files},
+        )))
+        task.rollback()
+        self.assertEqual(self.host.ran('restart'), [])
+        self.assertEqual(self.host.ran('stop'), [['/usr/bin/systemctl', 'stop', unit]])
+        self.assertFalse(self.host.active)
+
+        # Enabled resource still gets restarted on rollback.
+        self.host.calls.clear()
+        enabled_saved = json.loads(json.dumps(saved))
+        enabled_saved['spec']['enabled'] = True
+        backup_path.write_text(json.dumps(dict(
+            resources={rid: enabled_saved},
+            files={rid: b64_files},
+        )))
+        task.rollback()
+        self.assertEqual(self.host.ran('restart'), [['/usr/bin/systemctl', 'restart', unit]])
+
 
 class SharedHelperTests(unittest.TestCase):
     def test_create_key_never_replaces_and_rejects_links(self):

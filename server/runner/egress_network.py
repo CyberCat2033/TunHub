@@ -1,5 +1,8 @@
 """Persistent interception of native AWG client packets. Never touches OUTPUT."""
+from contextlib import contextmanager
+import fcntl
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -7,7 +10,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from egress_config import EgressError
-from sysutil import run as sysutil_run
+from sysutil import open_lock, run as sysutil_run
 
 CHAIN = 'TUNHUB_EGRESS'
 MARK = '0x4152'
@@ -146,12 +149,29 @@ def intact(info):
             raise EgressError('egress_network')
 
 
+# Lock hierarchy (strictly ordered to prevent deadlocks):
+#   1. awg_network (/etc/tunhub-components/amneziawg/.network.lock)
+#   2. egress_network.state_lock() (.<state>.lock adjacent to STATE)
+# egress_network never acquires awg_network's lock.
+@contextmanager
+def state_lock(path=None):
+    """Serialize read-modify-write access to client-egress.json."""
+    target = STATE if path is None else Path(path)
+    fd = open_lock(target.with_name('.' + target.name + '.lock'))
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def main():
     from panel import safe_file
-    safe_file(STATE)
-    info = json.loads(STATE.read_text())
-    if info.get('enabled'):
-        configure(info['interfaces'], info['transparentPort'], previous=info.get('previousInterfaces', []))
+    with state_lock(STATE):
+        safe_file(STATE)
+        info = json.loads(STATE.read_text())
+        if info.get('enabled'):
+            configure(info['interfaces'], info['transparentPort'], previous=info.get('previousInterfaces', []))
 
 
 def register_interface(name):
@@ -159,13 +179,15 @@ def register_interface(name):
     if not STATE.exists(): return
     if not re.fullmatch(r'ar[a-f0-9]{12}', name): raise EgressError()
     from panel import safe_file, atomic_file
-    safe_file(STATE)
-    info = json.loads(STATE.read_text())
-    if not info.get('enabled'): return
-    if name not in info['interfaces']:
-        info['interfaces'] = validate_interfaces([*info['interfaces'], name])
-        atomic_file(STATE, json.dumps(info, sort_keys=True, separators=(',', ':')).encode())
-    configure(info['interfaces'], info['transparentPort'])
+    with state_lock(STATE):
+        if not STATE.exists(): return
+        safe_file(STATE)
+        info = json.loads(STATE.read_text())
+        if not info.get('enabled'): return
+        if name not in info['interfaces']:
+            info['interfaces'] = validate_interfaces([*info['interfaces'], name])
+            atomic_file(STATE, json.dumps(info, sort_keys=True, separators=(',', ':')).encode())
+        configure(info['interfaces'], info['transparentPort'])
 
 
 if __name__ == '__main__':

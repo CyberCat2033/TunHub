@@ -629,5 +629,35 @@ class WebListenerTests(unittest.TestCase):
             self.assertEqual(runner_inspect.web_listeners(), [])
 
 
+class FrontJoinReconfigureTests(unittest.TestCase):
+    def test_front_join_reconfigure_propagates_unit_changed(self):
+        import contextlib
+        import front_join
+        for unit_changed in (True, False):
+            with self.subTest(unit_changed=unit_changed):
+                start_args = []
+                old_state = dict(groups=[], bound=dict(tls=[], http=[]), http=True, acmePort=0)
+                new_state = dict(groups=[dict(address='203.0.113.5', routes=[])], bound=dict(tls=['203.0.113.5'], http=[]), http=True, acmePort=0)
+
+                def fake_install_state(state, job_id, mark_unit=None):
+                    if unit_changed and mark_unit is not None:
+                        mark_unit()
+
+                with patch.object(front, 'lock', contextlib.nullcontext), \
+                        patch.object(front, 'load', return_value=old_state), \
+                        patch.object(front, 'observed', return_value='0' * 64), \
+                        patch.object(front, 'decode', side_effect=lambda raw: json.loads(raw)), \
+                        patch.object(front, 'addresses', return_value=['203.0.113.5']), \
+                        patch.object(front, 'listeners', return_value=[]), \
+                        patch.object(front, 'desired', return_value=[]), \
+                        patch.object(front, 'state_for', return_value=new_state), \
+                        patch.object(front, 'snapshot', return_value={}), \
+                        patch.object(front, 'install_state', side_effect=fake_install_state), \
+                        patch.object(front, 'start_or_reload', side_effect=lambda changed: start_args.append(changed)), \
+                        patch.object(front, 'confirm'):
+                    front_join.reconfigure('tt', 'job-1', lambda state: dict(http=True, acmePort=0, groups=[]))
+                self.assertEqual(start_args, [unit_changed])
+
+
 if __name__ == '__main__':
     unittest.main()

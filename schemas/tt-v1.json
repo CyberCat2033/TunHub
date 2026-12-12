@@ -34,7 +34,8 @@
           "name": {
             "type": "string",
             "maxLength": 128,
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$"
           },
           "enabled": {
             "type": "boolean"
@@ -107,7 +108,8 @@
             "name": {
               "type": "string",
               "maxLength": 128,
-              "minLength": 1
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$"
             },
             "enabled": {
               "type": "boolean"

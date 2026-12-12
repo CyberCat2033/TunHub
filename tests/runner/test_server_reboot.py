@@ -82,7 +82,7 @@ class ServerRebootTests(unittest.TestCase):
         self.start()
         path = reboot.record_path(self.store, self.req['id'])
         value = json.loads(path.read_text())
-        value['created'] = time.time()-181
+        value['created'] = time.monotonic()-181
         reboot.save(path, value)
         with self.assertRaises(reboot.RebootError): reboot.execute(self.store, self.req['id'])
         self.store.tick()
@@ -103,3 +103,44 @@ class ServerRebootTests(unittest.TestCase):
         reboot.execute(self.store, self.req['id'])
         reboot.execute(self.store, self.req['id'])
         self.assertEqual(self.commands.count(['/usr/bin/systemctl', 'reboot']), 1)
+
+    def test_monotonic_clock_immune_to_wall_clock_jumps_and_timeout_marks_failed(self):
+        mono = [1000.0]
+        wall = [1700000000.0]
+        with patch.object(reboot.time, 'monotonic', side_effect=lambda: mono[0]), \
+             patch.object(reboot.time, 'time', side_effect=lambda: wall[0]):
+            self.start()
+            # Jump wall-clock forward by 1 hour while monotonic only advances 10s.
+            wall[0] += 3600.0
+            mono[0] += 10.0
+            # Poll must still succeed (not expired) and execute must issue reboot.
+            self.assertEqual(reboot.poll(self.store, self.req), False)
+            reboot.execute(self.store, self.req['id'])
+            self.assertEqual(self.commands.count(['/usr/bin/systemctl', 'reboot']), 1)
+
+        # Fresh job where execute() times out: must persist failed=True so poll() never re-arms systemd-run.
+        store2_dir = self.root / 'store2'
+        store2_dir.mkdir()
+        store2 = Store(store2_dir)
+        self.addCleanup(store2.close)
+        req2 = dict(self.req, id='c' * 32)
+        self.commands.clear()
+        self.armed = False
+        mono[0] = 2000.0
+        with patch.object(reboot.time, 'monotonic', side_effect=lambda: mono[0]):
+            self.assertEqual(store2.request(req2)['code'], 'ok')
+            store2.tick()
+            # Advance monotonic past 180s expiry, then call execute().
+            mono[0] = 2200.0
+            with self.assertRaises(reboot.RebootError):
+                reboot.execute(store2, req2['id'])
+            saved = json.loads(reboot.record_path(store2, req2['id']).read_text())
+            self.assertTrue(saved['failed'])
+            # Even if monotonic were checked earlier or timer disappeared, poll() must fail and NOT re-arm systemd-run.
+            self.armed = False
+            mono[0] = 2010.0
+            before_runs = sum(c[0] == '/usr/bin/systemd-run' for c in self.commands)
+            with self.assertRaises(reboot.RebootError):
+                reboot.poll(store2, req2)
+            after_runs = sum(c[0] == '/usr/bin/systemd-run' for c in self.commands)
+            self.assertEqual(after_runs, before_runs)

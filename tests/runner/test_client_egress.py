@@ -217,6 +217,67 @@ class TransactionTests(unittest.TestCase):
         task.rollback()
         self.assertEqual(len(restarts), 1)
 
+    def test_rollback_restores_network_before_xray_and_isolates_step_failures(self):
+        tt_item = dict(id='', path='/fixture/tt.toml', owner=None, unit='tunhub-tt@a.service',
+                       active=True, native=True, sourceId=None, forward={'direct': {}})
+        self.mock(e, 'inventory', lambda store: dict(interfaces=['awg0'], tt=[copy.deepcopy(tt_item)]))
+        self.mock(e, 'update_tt', lambda *args, **kwargs: None)
+        req = self.request('b')
+        task = e.EgressApply(self.store, req)
+        task.step(0); task.step(1)
+        order = []
+        real_configure = e.configure_network
+        real_apply = e.apply_template
+
+        def track_network(*args, **kwargs):
+            order.append('network')
+            return real_configure(*args, **kwargs)
+
+        def track_xray(*args, **kwargs):
+            order.append('xray')
+            return real_apply(*args, **kwargs)
+
+        def track_tt(*args, **kwargs):
+            order.append('tt')
+
+        with patch.object(e, 'configure_network', side_effect=track_network), \
+             patch.object(e, 'apply_template', side_effect=track_xray), \
+             patch.object(e, 'update_tt', side_effect=track_tt):
+            task.rollback()
+        self.assertEqual(order, ['network', 'xray', 'tt'])
+        self.assertTrue(task.read()['rolledBack'])
+        self.store.finish(req['id'], 'failed', 'failed', 3)
+
+        # Failure in apply_template must NOT prevent removing TPROXY network rules or restoring TT.
+        initial_config = copy.deepcopy(self.config)
+        req2 = self.request('c')
+        task2 = e.EgressApply(self.store, req2)
+        task2.step(0); task2.step(1)
+        net_calls = []
+        tt_calls = []
+        with patch.object(e, 'configure_network', side_effect=lambda *a, **kw: (net_calls.append(a[0]['enabled']), real_configure(*a, **kw))), \
+             patch.object(e, 'apply_template', side_effect=e.EgressError('egress_config_failed')), \
+             patch.object(e, 'update_tt', side_effect=lambda *a, **kw: tt_calls.append(a[1]['path'])):
+            with self.assertRaises(e.EgressError):
+                task2.rollback()
+        self.assertEqual(net_calls, [False])
+        self.assertEqual(tt_calls, ['/fixture/tt.toml'])
+        self.assertFalse(task2.read().get('rolledBack'))
+        self.config = copy.deepcopy(initial_config)
+        self.store.finish(req2['id'], 'failed', 'failed', 3)
+
+        # Failure in update_tt must NOT leave TPROXY network rules active.
+        req3 = self.request('d')
+        task3 = e.EgressApply(self.store, req3)
+        task3.step(0); task3.step(1)
+        net_calls3 = []
+        with patch.object(e, 'configure_network', side_effect=lambda *a, **kw: (net_calls3.append(a[0]['enabled']), real_configure(*a, **kw))), \
+             patch.object(e, 'update_tt', side_effect=e.EgressError('egress_config_failed')):
+            with self.assertRaises(e.EgressError):
+                task3.rollback()
+        self.assertEqual(net_calls3, [False])
+        self.assertFalse(task3.read().get('rolledBack'))
+
     def test_origin_is_kept_with_the_exit_and_dropped_with_a_plain_link(self):
         origin = dict(server='server-b', panelId='c' * 32, inboundId=7)
         req = self.request('b', origin=origin)
@@ -255,6 +316,44 @@ class TransactionTests(unittest.TestCase):
         e.effective_forward(vpn)
         self.assertEqual(vpn['forward_protocol'], e.forward(1080))
         self.assertEqual(vpn['credentials_file'], '/private/credentials')
+
+    def test_state_lock_serializes_concurrent_register_interface_and_check(self):
+        import threading
+        self.finish(self.request('b'))
+        self.assertTrue(hasattr(n, 'state_lock'))
+        events = []
+        entered = threading.Event()
+        release = threading.Event()
+
+        def worker():
+            entered.set()
+            with patch.object(n, 'STATE', e.STATE), patch.object(n, 'configure', lambda *a, **kw: None):
+                n.register_interface('ar111111111111')
+            events.append('registered')
+
+        with n.state_lock(e.STATE):
+            t = threading.Thread(target=worker)
+            t.start()
+            entered.wait(timeout=2)
+            # While lock is held, register_interface must block and NOT complete.
+            t.join(timeout=0.15)
+            self.assertTrue(t.is_alive())
+            self.assertEqual(events, [])
+            events.append('releasing')
+        t.join(timeout=2)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(events, ['releasing', 'registered'])
+        self.assertIn('ar111111111111', e.load()['interfaces'])
+
+        # Concurrent register_interface during probe in e.check() must not be overwritten.
+        def probe_that_registers(*args):
+            with patch.object(n, 'STATE', e.STATE), patch.object(n, 'configure', lambda *a, **kw: None):
+                n.register_interface('ar222222222222')
+            return dict(tcp=True, udp=True)
+
+        with patch.object(e.probe, 'check', side_effect=probe_that_registers):
+            e.check(self.store, 'a' * 32)
+        self.assertIn('ar222222222222', e.load()['interfaces'])
 
 
 class NetworkTests(unittest.TestCase):

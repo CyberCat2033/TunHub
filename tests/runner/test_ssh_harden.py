@@ -366,6 +366,126 @@ class HardeningTests(unittest.TestCase):
             with h.harden_lock():
                 pass
 
+    def test_ufw_crash_window_records_pending_intent_and_rollback_recovers(self):
+        ufw4, ufw6 = h.UFW_FILES
+        original_v4 = b'# ufw v4 before\n'
+        original_v6 = b'# ufw v6 before\n'
+        ufw4.write_bytes(original_v4)
+        ufw6.write_bytes(original_v6)
+        entry4 = h.snapshot(ufw4)
+        entry4['allowed'] = [h.digest(h.content(entry4))]
+        entry6 = h.snapshot(ufw6)
+        entry6['allowed'] = [h.digest(h.content(entry6))]
+        self.info['files'] = self.info['files'][:3] + [entry4, entry6]
+        self.set_info(phase='staging')
+
+        pending_before_allow = {}
+        deleted_commands = []
+        real_exists = Path.exists
+
+        def fake_exists(path_self):
+            if str(path_self) == '/usr/sbin/ufw':
+                return True
+            return real_exists(path_self)
+
+        def fake_run(command, check=True, input=None, timeout=20):
+            if command[:2] == ['/usr/sbin/ufw', 'status']:
+                return subprocess.CompletedProcess(command, 0, 'Status: active\n', '')
+            if command[:2] == ['/usr/sbin/ufw', 'allow']:
+                saved = h.load_info(JOB)
+                pending_before_allow['value'] = saved.get('ufw_allow_pending')
+                # Simulate UFW modifying user.rules, then process crashes before save_info!
+                ufw4.write_bytes(original_v4 + b'-A ufw-user-input -p tcp --dport 2222 -j ACCEPT\n')
+                raise RuntimeError('simulated crash after ufw allow')
+            if command[:3] == ['/usr/sbin/ufw', 'delete', 'allow']:
+                deleted_commands.append(command)
+                ufw4.write_bytes(original_v4)
+                return subprocess.CompletedProcess(command, 0, 'Rule deleted\n', '')
+            return subprocess.CompletedProcess(command, 0, '', '')
+
+        req = dict(version=1, action='submit', id=JOB, kind='ssh_harden', count=7, interval=1,
+                   payload=json.dumps(dict(username='alice', port=2222, sudoPassword='pw')), fingerprint='f' * 64)
+        job = h.SshHardenJob(self.store, req)
+        with patch.object(Path, 'exists', fake_exists), patch.object(h, 'run', side_effect=fake_run):
+            with self.assertRaises(RuntimeError):
+                job.firewall(h.load_info(JOB))
+            # Intent must have been persisted BEFORE invoking ufw allow.
+            self.assertIsNotNone(pending_before_allow.get('value'))
+            self.assertEqual(pending_before_allow['value']['port'], 2222)
+            self.assertEqual(pending_before_allow['value']['before'][str(ufw4)], h.digest(original_v4))
+            # Rollback must safely delete the rule and verify return to original digest.
+            ok = h._rollback(JOB, h.load_info(JOB), force=True)
+            self.assertTrue(ok)
+            self.assertEqual(deleted_commands, [['/usr/sbin/ufw', 'delete', 'allow', '2222/tcp']])
+            after = h.load_info(JOB)
+            self.assertEqual(after['phase'], 'rolled_back')
+            self.assertNotIn('ufw_allow_pending', after)
+            self.assertEqual(ufw4.read_bytes(), original_v4)
+
+    def test_ufw_pending_rollback_handles_unchanged_and_tampered_files(self):
+        ufw4, ufw6 = h.UFW_FILES
+        original_v4 = b'# ufw v4 before\n'
+        original_v6 = b'# ufw v6 before\n'
+        ufw4.write_bytes(original_v4)
+        ufw6.write_bytes(original_v6)
+        entry4 = h.snapshot(ufw4); entry4['allowed'] = [h.digest(h.content(entry4))]
+        entry6 = h.snapshot(ufw6); entry6['allowed'] = [h.digest(h.content(entry6))]
+        self.info['files'] = self.info['files'][:3] + [entry4, entry6]
+
+        # Case 1: crash happened after recording intent but before ufw modified any rule file.
+        self.info['ufw_allow_pending'] = dict(
+            port=2222, before={str(ufw4): h.digest(original_v4), str(ufw6): h.digest(original_v6)},
+        )
+        self.set_info(phase='staging')
+        calls = []
+        with patch.object(h, 'run', side_effect=lambda cmd, **kw: (calls.append(cmd), subprocess.CompletedProcess(cmd, 0, '', ''))[1]):
+            self.assertTrue(h._rollback(JOB, h.load_info(JOB), force=True))
+        self.assertFalse(any(c[:3] == ['/usr/sbin/ufw', 'delete', 'allow'] for c in calls))
+        self.assertNotIn('ufw_allow_pending', h.load_info(JOB))
+
+        # Case 2: unrelated UFW edit prevents returning to the original digest -> rollback_failed.
+        ufw4.write_bytes(original_v4 + b'-A ufw-user-input -p tcp --dport 9999 -j ACCEPT\n')
+        self.info['ufw_allow_pending'] = dict(
+            port=2222, before={str(ufw4): h.digest(original_v4), str(ufw6): h.digest(original_v6)},
+        )
+        self.set_info(phase='staging')
+        with patch.object(h, 'run', return_value=subprocess.CompletedProcess(['ufw'], 0, '', '')):
+            self.assertFalse(h._rollback(JOB, h.load_info(JOB), force=True))
+        self.assertEqual(h.load_info(JOB)['phase'], 'rollback_failed')
+
+    def test_create_user_places_clean_key_first_and_filters_cloud_init_and_duplicates(self):
+        pub_key = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyPayload1234567890123456789012345678 new@host'
+        cloud_init_same_key = (
+            'no-port-forwarding,no-agent-forwarding,no-X11-forwarding,'
+            'command="echo \'Please login as \\"ubuntu\\" rather than \\"root\\".\';echo;sleep 10;exit 142" '
+            'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyPayload1234567890123456789012345678 root@cloud'
+        )
+        other_cmd_key = 'command="/bin/false" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherForcedCmdKey123456789012345678901234 other@host'
+        dup_clean_same_key = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyPayload1234567890123456789012345678 old@comment'
+        safe_backup_key = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISafeBackupKeyPayload1234567890123456789012 backup@host'
+        h.ROOT_AUTH.write_text('\n'.join([
+            '# comment line',
+            cloud_init_same_key,
+            other_cmd_key,
+            dup_clean_same_key,
+            safe_backup_key,
+        ]) + '\n')
+        home = h.HOME_DIRECTORY / 'fixture'
+        home.mkdir(parents=True, exist_ok=True)
+        payload = json.loads(self.req['payload'])
+        payload['publicKey'] = pub_key
+        req = {**self.req, 'payload': json.dumps(payload)}
+        job = h.SshHardenJob(self.store, req)
+        with patch.object(h.os, 'chown'), patch.object(h.os, 'fchown'):
+            job.create_user(self.info)
+        auth_lines = (home / '.ssh' / 'authorized_keys').read_text().splitlines()
+        self.assertEqual(auth_lines[0], pub_key)
+        self.assertIn(safe_backup_key, auth_lines)
+        self.assertEqual(len(auth_lines), 2)
+        self.assertFalse(any('command=' in line for line in auth_lines))
+        self.assertFalse(any('exit 142' in line for line in auth_lines))
+
 
 if __name__ == '__main__':
     unittest.main()
+

@@ -117,6 +117,25 @@ class TrustTunnelTests(unittest.TestCase):
             with self.subTest(changes=changes),self.assertRaises((tt.TtError,ValueError)):
                 tt.parse_payload(json.dumps(candidate))
 
+    def test_tt_name_rejects_control_characters_in_native_and_adopted_resources(self):
+        for bad_name in ('line\nbreak', 'null\x00byte', 'ctrl\x1fchar', 'del\x7fchar'):
+            with self.subTest(kind='native', bad_name=repr(bad_name)):
+                candidate = payload()
+                candidate['resources'][0]['name'] = bad_name
+                with self.assertRaises((tt.TtError, ValueError)):
+                    tt.parse_payload(json.dumps(candidate))
+            with self.subTest(kind='adopted', bad_name=repr(bad_name)):
+                candidate = payload()
+                candidate['resources'][0] = dict(
+                    id='b' * 32, name=bad_name, enabled=True, deleted=False,
+                    endpoint='203.0.113.1', externalPort=443, port=443,
+                    adoption=dict(sourceId='a' * 32, observedHash='f' * 64),
+                    domain='vpn.example.com', listen='0.0.0.0', quic=False,
+                    outbound='direct', socksAddress='127.0.0.1:1080',
+                )
+                with self.assertRaises((tt.TtError, ValueError)):
+                    tt.parse_payload(json.dumps(candidate))
+
     def test_stable_distinct_passwords_revocation_and_explicit_rotation(self):
         p=payload();info=dict(domain='vpn.example.com',error=None)
         with tempfile.TemporaryDirectory() as d:
@@ -684,6 +703,42 @@ class NativeTtApplyTests(unittest.TestCase):
         self.assertEqual(steps, [0, 1])  # Prepare and the failed step only.
         self.assertEqual([f.read_bytes() for f in tt.paths(p['resources'][0]['id'])[:3]], files)
         self.assertFalse(list(self.store.directory.glob('recover-*')))
+
+    def test_rollback_does_not_restart_disabled_resource(self):
+        import base64
+        p = payload()
+        p['resources'][0]['enabled'] = False
+        self.assertEqual(self.submit(p, 1)[0], 'succeeded')
+        rid = p['resources'][0]['id']
+        flist = tt.paths(rid)
+        unit = tt.unit_for(rid)
+        saved = tt.owned(self.store)[rid]
+        self.assertFalse(self.host.active)
+        self.host.calls.clear()
+        req = dict(version=1, action='submit', kind='tt_apply', id='9' * 32, count=3, interval=1,
+                   payload=json.dumps(p), fingerprint='a' * 64)
+        task = tt.TtApply(self.store, req)
+        backup_path = self.store.directory / ('tt-backup-' + req['id'] + '.json')
+        b64_files = [base64.b64encode(path.read_bytes()).decode('ascii') if path.exists() else None for path in flist]
+        backup_path.write_text(json.dumps(dict(
+            records={rid: saved},
+            files={rid: b64_files},
+        )))
+        task.rollback()
+        self.assertEqual(self.host.ran('restart'), [])
+        self.assertEqual(self.host.ran('stop'), [['/usr/bin/systemctl', 'stop', unit]])
+        self.assertFalse(self.host.active)
+
+        # Enabled resource still restarts on rollback.
+        self.host.calls.clear()
+        enabled_saved = copy.deepcopy(saved)
+        enabled_saved['spec']['enabled'] = True
+        backup_path.write_text(json.dumps(dict(
+            records={rid: enabled_saved},
+            files={rid: b64_files},
+        )))
+        task.rollback()
+        self.assertEqual(self.host.ran('restart'), [['/usr/bin/systemctl', 'restart', unit]])
 
 
 class TtLockTests(unittest.TestCase):

@@ -773,7 +773,28 @@ def begin(store, request):
         info = prepare(store, request)
         save(store, info)
     arm(info)  # Crash-recoverable cleanup is armed BEFORE creating the access.
-    apply(store, info)
+    lease_file = directory(store) / (key + '.json')
+    try:
+        apply(store, info)
+    except Exception as error:
+        if isinstance(error, ProbeError) and error.code == 'probe_changed':
+            lease_file.unlink(missing_ok=True)
+            try:
+                retire(key)
+            except Exception:
+                pass
+        else:
+            try:
+                cleanup(store, info)
+            except Exception:
+                pass
+            else:
+                lease_file.unlink(missing_ok=True)
+                try:
+                    retire(key)
+                except Exception:
+                    pass
+        raise
     return public(info)
 
 

@@ -3,7 +3,7 @@ import copy
 import json
 from pathlib import Path
 from panel import PANEL, atomic_file, command, safe_file
-from sysutil import port_available
+from sysutil import port_available, xray_binary
 from vless import VlessError, _wild, canonical, digest, holds_listener, normal, panel_for, subset
 
 
@@ -111,7 +111,7 @@ def preflight(store, panel_id, p, rows=None, api=None):
     settings = config['settings']
     if isinstance(settings.get('clients'), list):
         settings['clients'] = [c for c in settings['clients'] if c.get('enable', True)]
-    command([str(PANEL / 'bin/xray-linux-amd64'), 'run', '-test', '-config', 'stdin:'],
+    command([str(xray_binary(PANEL)), 'run', '-test', '-config', 'stdin:'],
         input_data=canonical(dict(inbounds=[config], outbounds=[dict(protocol='freedom')])).encode())
     return dict(fingerprint=digest(dict(panelId=panel_id, desired=normal(desired), observed=p['observedHash'])),
         inboundId=current['id'], name=desired['remark'], clients=len(object_field(current['settings']).get('clients', [])))

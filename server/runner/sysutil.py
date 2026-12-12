@@ -8,6 +8,7 @@ watchdogs (awg-quick hooks, the SSH-hardening watchdog) can use it cheaply.
 import json
 import os
 from pathlib import Path
+import platform
 import secrets
 import socket
 import stat
@@ -205,3 +206,19 @@ def port_available(host, port, tcp=True, udp=False):
     finally:
         for s in sockets:
             s.close()
+
+
+def xray_binary(panel_dir=Path('/usr/local/x-ui')):
+    """Return the Xray binary path inside ``panel_dir`` for the host architecture."""
+    bin_dir = Path(panel_dir) / 'bin'
+    arch = platform.machine().lower()
+    preferred = 'xray-linux-arm64' if arch in ('aarch64', 'arm64') else 'xray-linux-amd64'
+    fallback = 'xray-linux-amd64' if preferred == 'xray-linux-arm64' else 'xray-linux-arm64'
+    candidate = bin_dir / preferred
+    if candidate.exists():
+        return candidate
+    alt = bin_dir / fallback
+    if alt.exists():
+        return alt
+    return candidate
+

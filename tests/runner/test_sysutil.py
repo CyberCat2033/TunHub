@@ -58,6 +58,50 @@ class RunTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 sysutil.open_lock(link)
 
+    def test_xray_binary_detects_arch_and_is_used_by_modules(self):
+        from unittest.mock import patch
+        import egress_probe
+        import managed_vless
+        import observed_inbounds
+        with tempfile.TemporaryDirectory() as root:
+            panel_dir = Path(root)
+            (panel_dir / 'bin').mkdir()
+            with patch('platform.machine', return_value='x86_64'):
+                self.assertEqual(sysutil.xray_binary(panel_dir), panel_dir / 'bin' / 'xray-linux-amd64')
+            with patch('platform.machine', return_value='aarch64'):
+                self.assertEqual(sysutil.xray_binary(panel_dir), panel_dir / 'bin' / 'xray-linux-arm64')
+            with patch('platform.machine', return_value='arm64'):
+                self.assertEqual(sysutil.xray_binary(panel_dir), panel_dir / 'bin' / 'xray-linux-arm64')
+
+            # Modules resolve the arm64 binary on aarch64 rather than hardcoding xray-linux-amd64.
+            arm_bin = panel_dir / 'bin' / 'xray-linux-arm64'
+            arm_bin.write_bytes(b'arm64')
+            with patch('platform.machine', return_value='aarch64'):
+                with patch.object(egress_probe, 'BINARY', None):
+                    self.assertEqual(egress_probe.xray_path(panel_dir), arm_bin)
+                row = dict(id=1, remark='test', listen='0.0.0.0', port=443, protocol='vless', enable=True,
+                           settings='{"clients":[]}', streamSettings='{}', sniffing='{}')
+                with patch.object(observed_inbounds, 'PANEL', panel_dir), \
+                        patch.object(observed_inbounds, 'read', return_value=(None, row)), \
+                        patch('vless_front.backend_route', return_value=None), \
+                        patch.object(observed_inbounds, 'command') as mock_cmd:
+                    observed_inbounds.preflight(None, 'p' * 32, dict(
+                        inboundId=1,
+                        observedHash=observed_inbounds.digest(observed_inbounds.normal(row)),
+                        patch=dict(remark='test2'),
+                    ), rows=[row], api=object())
+                    self.assertEqual(mock_cmd.call_args.args[0][0], str(arm_bin))
+                with patch.object(managed_vless.vless, 'PANEL', panel_dir), \
+                        patch.object(managed_vless, 'proxy_fields', return_value=({}, '')), \
+                        patch.object(managed_vless.vless, 'command') as mock_cmd:
+                    p = dict(panelId='p' * 32, workspaceId='w' * 32, users=[], resources=[])
+                    r = dict(id='r' * 32, port=443, enabled=True, deleted=False,
+                             transport='tcp', security='none',
+                             adoption=dict(sourceId='1', observedHash='a' * 64))
+                    current = dict(row=row, fingerprint='a' * 64)
+                    managed_vless.build(None, p, r, None, current, preview=True)
+                    self.assertEqual(mock_cmd.call_args.args[0][0], str(arm_bin))
+
 
 if __name__ == '__main__':
     unittest.main()

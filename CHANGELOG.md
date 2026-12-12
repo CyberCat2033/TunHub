@@ -6,6 +6,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Additional server runner reliability and security fixes: SSH hardening now places the user's clean public key first and strips cloud-init forced-command entries (`exit 142`) and duplicate keys when copying root's `authorized_keys`; Xray binary selection now detects `arm64`/`aarch64` servers automatically instead of assuming `amd64`; rolling back failed AmneziaWG or TrustTunnel updates no longer starts disabled services; concurrent client egress state updates are serialized with file locking; component upgrade validation enforces mandatory SHA-256 checksums, inline archive size limits, and safe local file checks; panel installation writes the secret web base path directly to `x-ui.db` instead of passing it on the command line; shared-port reconfiguration propagates unit reloads; Go builds terminate their full process group on cancel/timeout; server reboot timeouts use a monotonic clock; and TrustTunnel names reject control characters (runner v123).
+- Server runner hardening and recovery fixes: sensitive job inputs (SSH hardening sudo password, client egress exit link, and imported TrustTunnel private key) are no longer written to the unencrypted job history database and are removed once the job finishes (with legacy entries scrubbed on startup); failed component upgrades now properly fall back to restoring backed-up data when the previous binary cannot start on a migrated database; SSH hardening recovers cleanly if interrupted right after adding a UFW rule; client egress rollback disables TPROXY routing rules before stopping Xray TPROXY and isolates component failures; and failed REALITY connection probes clean up their temporary inbound and lease immediately instead of blocking jobs for 15 minutes (runner v122).
+
 ## [1.0.1] - 2026-12-11
 
 ### Added

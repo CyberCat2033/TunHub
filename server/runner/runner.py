@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Private SSH RPC and durable diagnostic worker. No user-supplied commands."""
 import fcntl
+import hashlib
 import json
 import shutil
 import os
@@ -137,6 +138,12 @@ FRONT_SWEEP_INTERVAL = 30
 # Jobs that run apt-get themselves (tt_certificate installs certbot;
 # front_apply, vless_apply and tt_apply install haproxy via front_join).
 GUARD_APT_KINDS = ('apt_update', 'apt_upgrade', 'tt_certificate', 'front_apply', 'vless_apply', 'tt_apply')
+# Kinds whose RPC payload carries plaintext secrets that must never enter jobs.sqlite.
+SECRET_PAYLOAD_FIELDS = {
+    'ssh_harden': ('sudoPassword',),
+    'egress_apply': ('uri',),
+    'tt_certificate': ('privateKeyPem',),
+}
 TABLES = (
     'CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, request TEXT NOT NULL, status TEXT NOT NULL, checkpoint INTEGER NOT NULL, sequence INTEGER NOT NULL, cancel INTEGER NOT NULL, created REAL NOT NULL)',
     'CREATE TABLE IF NOT EXISTS events (id TEXT NOT NULL, sequence INTEGER NOT NULL, event TEXT NOT NULL, PRIMARY KEY(id,sequence))',
@@ -266,6 +273,138 @@ def clear_managed_clients(store):
     return dict(cleared=cleared)
 
 
+def secret_payload_path(directory, job_id):
+    if not isinstance(job_id, str) or re.fullmatch('[a-f0-9]{32}', job_id) is None:
+        return None
+    return Path(directory) / ('job-secret-' + job_id + '.json')
+
+
+def cleanup_secret_payload(directory, job_id):
+    path = secret_payload_path(directory, job_id)
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def redact_secret_payload(kind, raw_payload):
+    """Strip plaintext secrets from a job payload, returning ``(redacted_json, sha256)`` or None."""
+    fields = SECRET_PAYLOAD_FIELDS.get(kind)
+    if not fields or not isinstance(raw_payload, str):
+        return None
+    try:
+        parsed = json.loads(raw_payload)
+    except ValueError:
+        return None
+    if type(parsed) is not dict:
+        return None
+    present = [field for field in fields if isinstance(parsed.get(field), str) and parsed[field]]
+    if not present:
+        return None
+    digest_hex = hashlib.sha256(raw_payload.encode('utf-8')).hexdigest()
+    sanitized = dict(parsed)
+    for field in present:
+        sanitized[field] = ''
+    sanitized['_secretSha256'] = digest_hex
+    encoded = json.dumps(sanitized, sort_keys=True, separators=(',', ':'))
+    if len(encoded) > 262144:
+        encoded = json.dumps({'_secretSha256': digest_hex}, sort_keys=True, separators=(',', ':'))
+    return encoded, digest_hex
+
+
+def stage_secret_payload(directory, req, write=True):
+    """Persist secret-bearing payload in a 0600 file and return redacted request + path."""
+    redacted = redact_secret_payload(req.get('kind'), req.get('payload'))
+    if redacted is None:
+        return req, None
+    encoded_payload, _digest_hex = redacted
+    staged_path = None
+    if write:
+        path = secret_payload_path(directory, req.get('id'))
+        if path is not None:
+            from panel import atomic_file
+            data = json.dumps({'payload': req['payload']}, sort_keys=True, separators=(',', ':')).encode('utf-8')
+            atomic_file(path, data, mode=0o600)
+            staged_path = path
+    return {**req, 'payload': encoded_payload}, staged_path
+
+
+def unstage_secret_payload(directory, req):
+    """Restore the original payload from its 0600 staged file if present and verified."""
+    if req.get('kind') not in SECRET_PAYLOAD_FIELDS:
+        return req
+    try:
+        parsed = json.loads(req.get('payload', ''))
+    except ValueError:
+        return req
+    if type(parsed) is not dict or '_secretSha256' not in parsed:
+        return req
+    expected = parsed['_secretSha256']
+    path = secret_payload_path(directory, req.get('id'))
+    if path is None or not path.exists():
+        return req
+    try:
+        from panel import safe_file
+        safe_file(path, 524288)
+        if path.lstat().st_mode & 0o077:
+            return req
+        staged = json.loads(path.read_text())
+    except Exception:
+        return req
+    raw_payload = staged.get('payload') if isinstance(staged, dict) else None
+    if not isinstance(raw_payload, str):
+        return req
+    if hashlib.sha256(raw_payload.encode('utf-8')).hexdigest() != expected:
+        return req
+    return {**req, 'payload': raw_payload}
+
+
+def scrub_historical_secrets(db):
+    """Scrub plaintext secrets left in historical terminal jobs.request rows.
+
+    Read-only when clean so opening Store never takes a write lock unnecessarily.
+    """
+    marks = ','.join('?' * len(SCHEMA['terminal']))
+    kind_clause = ' OR '.join('request LIKE ?' for _ in SECRET_PAYLOAD_FIELDS)
+    params = (*SCHEMA['terminal'], *('%"kind":"' + k + '"%' for k in SECRET_PAYLOAD_FIELDS))
+    updates = []
+    for row in db.execute('SELECT id, request FROM jobs WHERE status IN (' + marks + ') AND (' + kind_clause + ')', params).fetchall():
+        try:
+            req = json.loads(row['request'])
+        except ValueError:
+            continue
+        if not isinstance(req, dict):
+            continue
+        redacted = redact_secret_payload(req.get('kind'), req.get('payload'))
+        if redacted is None:
+            continue
+        encoded_payload, _digest_hex = redacted
+        updated = json.dumps({**req, 'payload': encoded_payload}, sort_keys=True, separators=(',', ':'))
+        updates.append((updated, row['id']))
+    if updates:
+        with db:
+            db.executemany('UPDATE jobs SET request=? WHERE id=?', updates)
+
+
+def sweep_secret_payloads(store):
+    """Scrub historical jobs.request secrets and drop staged secret files of terminal jobs."""
+    scrub_historical_secrets(store.db)
+    for path in Path(store.directory).glob('job-secret-*.json'):
+        if path.is_symlink() or not path.is_file():
+            continue
+        job_id = path.name[len('job-secret-'):-len('.json')]
+        if re.fullmatch('[a-f0-9]{32}', job_id) is None:
+            continue
+        row = store.db.execute('SELECT status FROM jobs WHERE id=?', (job_id,)).fetchone()
+        if row is None or row['status'] in SCHEMA['terminal']:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def cleanup_job_transients(directory, job_id):
     """Per-job files that are useless once the job succeeded (or was cancelled
     before any step). Failed and partially applied jobs keep theirs: resume
@@ -275,8 +414,9 @@ def cleanup_job_transients(directory, job_id):
     directory = Path(directory)
     for pattern in (f'vless-backup-{job_id}.json', f'awg-backup-{job_id}.json',
                     f'tt-backup-{job_id}.json', f'inbound-backup-{job_id}.json',
-                    # Staged payloads may hold transport secrets.
+                    # Staged payloads may hold transport or credential secrets.
                     f'inbound-request-{job_id}.json', f'inbound-removal-{job_id}.json',
+                    f'job-secret-{job_id}.json',
                     f'apt-{job_id}.started', f'reboot-{job_id}.json',
                     f'reboot-{job_id}.lock', f'awg-intent-{job_id}-*.json',
                     f'tt-intent-{job_id}-*.json', f'upgrade-{job_id}*',
@@ -375,6 +515,14 @@ def resumable(store, row, request, required=None):
     if kind == 'egress_access' and row['checkpoint'] > 0 and \
             not (store.directory / ('egress-access-' + row['id'] + '.json')).is_file():
         return False  # Its intent expired: a new plan issues new access.
+    if kind == 'tt_certificate':
+        try:
+            payload = json.loads(request.get('payload', ''))
+        except ValueError:
+            payload = {}
+        secret_file = secret_payload_path(store.directory, row['id'])
+        if isinstance(payload, dict) and '_secretSha256' in payload and (secret_file is None or not secret_file.is_file()):
+            return False  # Its staged private key was removed on terminal transition.
     return checks_allow_resume(store, request, required)
 
 
@@ -549,6 +697,7 @@ class Store:
                 for statement in TABLES:
                     self.db.execute(statement)
                 self.db.execute('PRAGMA user_version=1')
+        scrub_historical_secrets(self.db)
 
     def close(self):
         self.db.close()
@@ -891,6 +1040,7 @@ class Store:
             required = {}  # Each component's installed files are read once per reply.
             return self.response('ok', [self.job(row, max(row['sequence'] - 1, 0), required) for row in rows])
         self.db.execute('BEGIN IMMEDIATE')
+        staged_secret = None
         try:
             stopped = self.daemon_stopped()
             if action != 'cancel' and stopped:
@@ -899,7 +1049,11 @@ class Store:
             if action == 'submit':
                 if req['kind'] == 'inbound_update' and (row is not None or not self.db.execute("SELECT 1 FROM jobs WHERE status IN ('planned','running')").fetchone()):
                     req = stage_payload(self, req)
-                encoded = json.dumps(req, sort_keys=True, separators=(',', ':'))
+                if req['kind'] in SECRET_PAYLOAD_FIELDS:
+                    db_req, _ = stage_secret_payload(self.directory, req, write=False)
+                else:
+                    db_req = req
+                encoded = json.dumps(db_req, sort_keys=True, separators=(',', ':'))
                 if row is not None:
                     code = 'ok' if row['request'] == encoded else 'conflict'
                 elif self.db.execute("SELECT 1 FROM jobs WHERE status IN ('planned','running')").fetchone():
@@ -907,6 +1061,9 @@ class Store:
                 elif self.db.execute('SELECT COUNT(*) FROM jobs').fetchone()[0] >= SCHEMA['maxJobs'] and not self.prune_jobs():
                     code = 'capacity'
                 else:
+                    if req['kind'] in SECRET_PAYLOAD_FIELDS:
+                        db_req, staged_secret = stage_secret_payload(self.directory, req, write=True)
+                        encoded = json.dumps(db_req, sort_keys=True, separators=(',', ':'))
                     self.db.execute('INSERT INTO jobs VALUES (?,?,?,0,0,0,?)', (req['id'], encoded, 'planned', time.time()))
                     self.event(req['id'], 'planned', 0, req['count'])
                     row = self.db.execute('SELECT * FROM jobs WHERE id=?', (req['id'],)).fetchone()
@@ -940,6 +1097,11 @@ class Store:
             return self.response(code, jobs)
         except BaseException:
             self.db.rollback()
+            if staged_secret is not None:
+                try:
+                    staged_secret.unlink(missing_ok=True)
+                except OSError:
+                    pass
             raise
 
     def daemon_stopped(self):
@@ -980,6 +1142,7 @@ class Store:
             status = code
         self.db.execute('UPDATE jobs SET status=?, cancel=? WHERE id=?', (status, int(cancel or row['cancel']), row['id']))
         self.event(row['id'], code, row['checkpoint'], request['count'])
+        cleanup_secret_payload(self.directory, row['id'])
 
     def prune_jobs(self):
         """Free room for new jobs by forgetting old finished history.
@@ -1076,6 +1239,7 @@ class Store:
             self.db.execute("UPDATE jobs SET status='needs_attention' WHERE id=?", (job_id,))
             self.event(job_id, 'failed', row['checkpoint'], json.loads(row['request'])['count'])
             self.db.execute('DELETE FROM step_crashes WHERE id=?', (job_id,))
+        cleanup_secret_payload(self.directory, job_id)
 
     def heartbeat(self):
         with self.db:
@@ -1088,6 +1252,7 @@ class Store:
             self.db.execute('UPDATE jobs SET status=? WHERE id=?', (status, job_id))
             self.event(job_id, code, progress, total)
             self.db.execute('DELETE FROM step_crashes WHERE id=?', (job_id,))
+        cleanup_secret_payload(self.directory, job_id)
 
     def recover_step(self, task, req, row, code, marker):
         """Undo a failed resource step on the server (task.recover). Restored:
@@ -1131,6 +1296,8 @@ class Store:
             return 0.25
         _load_errors()
         req = validate_request(json.loads(row['request']))
+        if req['kind'] in SECRET_PAYLOAD_FIELDS:
+            req = unstage_secret_payload(self.directory, req)
         job_id = row['id']
         if req['kind'] in GUARD_APT_KINDS and not row['cancel'] and guard_apt_running(self):
             return 1  # Queued until the fail2ban install's apt-get ends.
@@ -1565,7 +1732,8 @@ def sweep_disk(store):
         from component_upgrade import drop_closed_windows
         drop_closed_windows(store, time.time() - RESUME_SECONDS)
 
-    for name, sweep in (('job directory', slim_finished_jobs), ('egress access', egress), ('component versions', versions),
+    for name, sweep in (('job directory', slim_finished_jobs), ('secret payloads', sweep_secret_payloads),
+                        ('egress access', egress), ('component versions', versions),
                         ('prepared components', prepared), ('upgrade windows', windows), ('runner versions', lambda store: prune_runner_versions())):
         try:
             sweep(store)

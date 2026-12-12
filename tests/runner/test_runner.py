@@ -942,6 +942,184 @@ class RunnerCoreTests(unittest.TestCase):
                     'cancelled',
                 )
 
+    def test_secret_fields_are_staged_not_stored_in_sqlite_and_unlinked_on_terminal(self):
+        cases = (
+            ('ssh_harden', '1' * 32, 7,
+             dict(username='alice', port=2222, sudoPassword='SuperSecretSudoPassword!123'),
+             'SuperSecretSudoPassword!123'),
+            ('egress_apply', '2' * 32, 3,
+             dict(panelId='a' * 32, enabled=True, uri='vless://11111111-1111-4111-8111-111111111111@exit.example:443#exit',
+                  socksPort=0, observedHash='0' * 64),
+             'vless://11111111-1111-4111-8111-111111111111@exit.example:443#exit'),
+            ('tt_certificate', '3' * 32, 4,
+             dict(id='c' * 32, domain='vpn.example', mode='import', listen='0.0.0.0', expectedIps=[], email='',
+                  certificate='', privateKey='', certificatePem='CERT-DATA',
+                  privateKeyPem='-----BEGIN PRIVATE KEY-----\nSECRETKEYDATA\n-----END PRIVATE KEY-----\n'),
+             'SECRETKEYDATA'),
+        )
+        for kind, job_id, count, payload, secret in cases:
+            with self.subTest(kind=kind):
+                req = dict(version=1, action='submit', id=job_id, kind=kind, count=count, interval=1,
+                           payload=json.dumps(payload), fingerprint='f' * 64)
+                res = self.store.request(req)
+                self.assertEqual(res['code'], 'ok', res)
+                stored = self.store.db.execute('SELECT request FROM jobs WHERE id=?', (job_id,)).fetchone()[0]
+                self.assertNotIn(secret, stored)
+                staged = self.directory / ('job-secret-' + job_id + '.json')
+                self.assertTrue(staged.is_file())
+                self.assertEqual(staged.stat().st_mode & 0o777, 0o600)
+                # Idempotent replay matches; different secret conflicts.
+                self.assertEqual(self.store.request(req)['code'], 'ok')
+                altered = dict(payload)
+                for key in ('sudoPassword', 'uri', 'privateKeyPem'):
+                    if key in altered:
+                        altered[key] = altered[key] + '-other'
+                self.assertEqual(self.store.request({**req, 'payload': json.dumps(altered)})['code'], 'conflict')
+                # Terminal transition unlinks the staged secret file.
+                self.store.finish(job_id, 'succeeded', 'succeeded', count)
+                self.assertFalse(staged.exists())
+                # Post-terminal idempotent replay still succeeds without recreating the secret file.
+                self.assertEqual(self.store.request(req)['code'], 'ok')
+                self.assertFalse(staged.exists())
+
+    def test_store_open_scrubs_historical_plaintext_secrets_without_writing_clean_db(self):
+        historical = (
+            ('4' * 32, 'ssh_harden', 7, 'succeeded',
+             dict(username='alice', port=2222, sudoPassword='LegacySudoPassword!')),
+            ('5' * 32, 'egress_apply', 3, 'succeeded',
+             dict(panelId='a' * 32, enabled=True, uri='vless://legacy-uuid@exit.example:443#legacy',
+                  socksPort=0, observedHash='0' * 64)),
+            ('6' * 32, 'tt_certificate', 4, 'failed',
+             dict(id='c' * 32, domain='vpn.example', mode='import', listen='0.0.0.0', expectedIps=[], email='',
+                  certificate='', privateKey='', certificatePem='CERT', privateKeyPem='LEGACY-PRIVATE-KEY')),
+        )
+        with self.store.db:
+            for job_id, kind, count, status, payload in historical:
+                raw = dict(version=1, action='submit', id=job_id, kind=kind, count=count, interval=1,
+                           payload=json.dumps(payload), fingerprint='e' * 64)
+                self.store.db.execute('INSERT INTO jobs VALUES (?,?,?,0,0,0,?)',
+                                      (job_id, json.dumps(raw, sort_keys=True, separators=(',', ':')), status, time.time()))
+        self.store.close()
+        reopened = Store(self.directory)
+        try:
+            for job_id, _kind, _count, _status, _payload in historical:
+                stored = reopened.db.execute('SELECT request FROM jobs WHERE id=?', (job_id,)).fetchone()[0]
+                for secret in ('LegacySudoPassword!', 'vless://legacy-uuid@exit.example:443#legacy', 'LEGACY-PRIVATE-KEY'):
+                    self.assertNotIn(secret, stored)
+        finally:
+            reopened.close()
+        clean = Store(self.directory)
+        try:
+            self.assertEqual(clean.db.total_changes, 0)
+        finally:
+            clean.close()
+        self.store = Store(self.directory)
+
+    def test_staged_secrets_are_delivered_to_tasks_and_unlinked_on_terminal(self):
+        from runner import sweep_secret_payloads
+
+        # 1. tt_certificate (mode=import): task receives real privateKeyPem; failure unlinks secret and sets resumable=False.
+        cert_id = '7' * 32
+        cert_payload = dict(
+            id='c' * 32, domain='vpn.example', mode='import', listen='0.0.0.0', expectedIps=[], email='',
+            certificate='', privateKey='', certificatePem='CERT-PEM',
+            privateKeyPem='-----BEGIN PRIVATE KEY-----\nTOPSECRET\n-----END PRIVATE KEY-----\n',
+        )
+        cert_req = dict(version=1, action='submit', id=cert_id, kind='tt_certificate', count=4, interval=1,
+                        payload=json.dumps(cert_payload), fingerprint='a' * 64)
+        self.assertEqual(self.store.request(cert_req)['code'], 'ok')
+        seen_cert = {}
+
+        class FakeCertJob:
+            def __init__(self, store, req):
+                seen_cert['payload'] = json.loads(req['payload'])
+
+            def step(self, number):
+                raise ValueError('boom')
+
+        with patch('runner.CertificateJob', FakeCertJob), \
+             patch('runner.guard_apt_running', return_value=False), \
+             patch('traffic.safe_sample'):
+            self.store.tick()
+        self.assertEqual(seen_cert['payload']['privateKeyPem'], cert_payload['privateKeyPem'])
+        self.assertNotIn('_secretSha256', seen_cert['payload'])
+        self.assertFalse((self.directory / ('job-secret-' + cert_id + '.json')).exists())
+        status = self.store.request(dict(version=1, action='status', id=cert_id, cursor=0))['jobs'][0]
+        self.assertEqual(status['status'], 'failed')
+        self.assertFalse(status['resumable'])
+
+        # 2. tt_certificate (mode=acme, no privateKeyPem): no secret file created and failed job stays resumable.
+        acme_id = '8' * 32
+        acme_payload = dict(
+            id='c' * 32, domain='vpn.example', mode='acme', listen='0.0.0.0', expectedIps=[], email='',
+            certificate='', privateKey='', certificatePem='', privateKeyPem='',
+        )
+        acme_req = dict(version=1, action='submit', id=acme_id, kind='tt_certificate', count=4, interval=1,
+                        payload=json.dumps(acme_payload), fingerprint='a' * 64)
+        self.assertEqual(self.store.request(acme_req)['code'], 'ok')
+        self.assertFalse((self.directory / ('job-secret-' + acme_id + '.json')).exists())
+        self.store.finish(acme_id, 'failed', 'failed', 4)
+        self.assertTrue(self.store.request(dict(version=1, action='status', id=acme_id, cursor=0))['jobs'][0]['resumable'])
+
+        # 3. egress_apply: task receives real uri across ticks; terminal status unlinks staged secret file.
+        egress_id = '9' * 32
+        egress_payload = dict(
+            panelId='a' * 32, enabled=True, uri='vless://22222222-2222-4222-8222-222222222222@exit.example:443#e',
+            socksPort=0, observedHash='0' * 64,
+        )
+        egress_req = dict(version=1, action='submit', id=egress_id, kind='egress_apply', count=3, interval=1,
+                          payload=json.dumps(egress_payload), fingerprint='b' * 64)
+        self.assertEqual(self.store.request(egress_req)['code'], 'ok')
+        seen_egress = []
+
+        class FakeEgress:
+            def __init__(self, store, req):
+                seen_egress.append(json.loads(req['payload']))
+                self.store, self.job_id = store, req['id']
+                self.path = store.directory / ('client-egress-' + req['id'] + '.json')
+
+            def step(self, number):
+                with self.store.db:
+                    self.store.checkpoint(self.job_id, number + 1, 'sample', 3)
+
+        with patch('client_egress.EgressApply', FakeEgress), patch('traffic.safe_sample'):
+            self.store.tick()
+            self.assertTrue((self.directory / ('job-secret-' + egress_id + '.json')).exists())
+            self.store.tick()
+            self.store.tick()
+        self.assertEqual(len(seen_egress), 3)
+        self.assertEqual(seen_egress[-1]['uri'], egress_payload['uri'])
+        self.assertNotIn('_secretSha256', seen_egress[-1])
+        self.assertFalse((self.directory / ('job-secret-' + egress_id + '.json')).exists())
+
+        # 4. ssh_harden: task receives real sudoPassword; sweep_secret_payloads removes orphan secret files.
+        ssh_id = 'a' * 32
+        ssh_payload = dict(username='alice', port=2222, sudoPassword='RealSudoPassword!9')
+        ssh_req = dict(version=1, action='submit', id=ssh_id, kind='ssh_harden', count=7, interval=1,
+                       payload=json.dumps(ssh_payload), fingerprint='c' * 64)
+        self.assertEqual(self.store.request(ssh_req)['code'], 'ok')
+        seen_ssh = {}
+
+        class FakeSshHarden:
+            def __init__(self, store, req):
+                seen_ssh['payload'] = json.loads(req['payload'])
+                self.store, self.job_id = store, req['id']
+
+            def tick(self):
+                self.store.finish(self.job_id, 'succeeded', 'ssh_harden_confirmed', 7)
+
+        with patch('runner.SshHardenJob', FakeSshHarden), patch('traffic.safe_sample'):
+            self.store.tick()
+        self.assertEqual(seen_ssh['payload']['sudoPassword'], 'RealSudoPassword!9')
+        self.assertNotIn('_secretSha256', seen_ssh['payload'])
+        self.assertFalse((self.directory / ('job-secret-' + ssh_id + '.json')).exists())
+
+        orphan = self.directory / ('job-secret-' + ('f' * 32) + '.json')
+        orphan.write_text('{"payload":"stale"}')
+        sweep_secret_payloads(self.store)
+        self.assertFalse(orphan.exists())
+
 
 if __name__ == '__main__':
     unittest.main()
+

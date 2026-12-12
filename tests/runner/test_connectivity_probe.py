@@ -273,7 +273,8 @@ class TargetProbeTests(unittest.TestCase):
         probe.reality_ready.side_effect = probe.ProbeError('probe_failed')
         result = self.store.request(self.request())
         self.assertEqual(result['code'], 'probe_failed', result)
-        self.assertEqual(len(self.api.rows), 1)
+        self.assertEqual(self.api.rows, [])
+        self.assertFalse(probe.active(self.store))
         end = probe.end(self.store, 'e' * 32)
         self.assertTrue(end['closed'])
         self.assertEqual(self.api.rows, [])
@@ -282,9 +283,31 @@ class TargetProbeTests(unittest.TestCase):
         self.api.crash = True  # The add happens, its answer is lost.
         result = self.store.request(self.request())
         self.assertNotEqual(result['code'], 'ok', result)
-        self.assertEqual(len(self.api.rows), 1)
-        self.assertTrue(probe.end(self.store, 'e' * 32)['closed'])
         self.assertEqual(self.api.rows, [])
+        self.assertFalse(probe.active(self.store))
+        # If immediate cleanup also fails (e.g. hard crash), probe.end still finds the inbound by remark.
+        self.api.crash = True
+        with patch.object(probe, 'cleanup', side_effect=OSError('crash during cleanup')):
+            result = self.store.request(self.request('f' * 32))
+        self.assertNotEqual(result['code'], 'ok', result)
+        self.assertEqual(len(self.api.rows), 1)
+        self.assertTrue(probe.end(self.store, 'f' * 32)['closed'])
+        self.assertEqual(self.api.rows, [])
+
+    def test_failed_begin_cleans_up_inbound_and_releases_lease_immediately(self):
+        probe.reality_ready.side_effect = probe.ProbeError('probe_failed')
+        result = self.store.request(self.request('1' * 32))
+        self.assertEqual(result['code'], 'probe_failed', result)
+        # Inbound and lease must be cleaned immediately without waiting for probe_end or 15-min TTL.
+        self.assertEqual(self.api.rows, [])
+        self.assertFalse(probe.active(self.store))
+        probe.retire.assert_called_with('1' * 32)
+        # Subsequent job submission must NOT be blocked with probe_busy.
+        p = vless_fixture.payload(); p['resources'] = p['resources'][:1]
+        plan = vless.plan(self.store, dict(id=p['panelId'], payload=json.dumps(p)))
+        submit = self.store.request(dict(version=1, action='submit', id='2' * 32, kind='vless_apply',
+                                         count=3, interval=1, payload=json.dumps(p), fingerprint=plan['fingerprint']))
+        self.assertEqual(submit['code'], 'ok', submit)
 
     def test_a_changed_temporary_inbound_is_reported_unstable(self):
         self.assertEqual(self.store.request(self.request())['code'], 'ok')
@@ -507,16 +530,18 @@ class FrontTargetProbeTests(unittest.TestCase):
             raise OSError('lost after the route')
         with patch.object(probe, 'front_add', crash):
             self.assertEqual(self.store.request(self.request(port=443))['code'], 'probe_failed')
-        self.assertEqual(len(self.runtime()), 1)
+        self.assertEqual((self.runtime(), self.api.rows), ([], []))
+        self.assertFalse(probe.active(self.store))
         result = self.store.request(self.request(port=443))
         self.assertEqual(result['code'], 'ok', result)
         self.assertEqual(len(self.runtime()), 1)
         self.assertEqual(len(self.api.rows), 1)
         self.assertTrue(probe.end(self.store, 'e' * 32)['closed'])
         self.assertEqual((self.runtime(), self.api.rows), ([], []))
-        # A crash, then only the end: the route goes with the inbound.
-        with patch.object(probe, 'front_add', crash):
+        # A crash where immediate cleanup also fails, then only the end: the route goes with the inbound.
+        with patch.object(probe, 'front_add', crash), patch.object(probe, 'cleanup', side_effect=OSError('hard crash')):
             self.store.request(self.request('f' * 32, port=443))
+        self.assertEqual(len(self.runtime()), 1)
         self.assertTrue(probe.end(self.store, 'f' * 32)['closed'])
         self.assertEqual((self.runtime(), self.api.rows), ([], []))
         self.assertEqual(self.system.maps[self.map], {'shop.example': 'tunhub_b20001'})

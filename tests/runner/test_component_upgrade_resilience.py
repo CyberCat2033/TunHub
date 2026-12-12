@@ -467,15 +467,15 @@ class ComponentUpgradeResilienceTests(unittest.TestCase):
             # Confirm original binary is restored after rollback
             self.assertEqual(fake_bin.read_bytes(), b'xray_v26.7')
 
-    def test_component_upgrade_missing_or_empty_sha256_computed_and_assigned(self):
-        """When manifest sha256 is missing or empty, digest(archive) is computed and assigned."""
+    def test_component_upgrade_missing_or_empty_sha256_rejected_and_explicit_verified(self):
+        """MED-04: empty/missing sha256 is rejected; explicit sha256 inside store.directory succeeds."""
         import io
-        test_dir = Path(self.temp_dir.name) / 'sha_test'
+        test_dir = self.store.directory / 'sha_test'
         test_dir.mkdir()
-        bin_file = test_dir / 'binary'
+        bin_file = Path(self.temp_dir.name) / 'binary'
         bin_file.write_bytes(b'installed_bin')
 
-        # Create valid tarball archive
+        # Create valid tarball archive inside store.directory
         archive_path = test_dir / 'archive.tar.gz'
         with tarfile.open(archive_path, 'w:gz') as t:
             data = b'new_bin_bytes'
@@ -485,32 +485,39 @@ class ComponentUpgradeResilienceTests(unittest.TestCase):
 
         expected_hash = hashlib.sha256(archive_path.read_bytes()).hexdigest()
 
-        # 1. validate_and_stage with empty sha256
-        manifest = {
+        # 1. validate_and_stage with empty sha256 is rejected; with explicit sha256 succeeds
+        manifest_empty = {
             'component': 'xray',
             'version': '26.9.9',
             'architecture': 'x86_64',
             'sha256': '',
             'binaryName': 'binary',
         }
-        req = {'id': '5' * 32, 'payload': manifest}
-        upgrader = ComponentUpgrader(self.store, req, manifest)
+        req = {'id': '5' * 32, 'payload': manifest_empty}
+        upgrader = ComponentUpgrader(self.store, req, manifest_empty)
         upgrader.detection = {
             'installed': True,
             'binaryPath': str(bin_file),
             'arch': 'x86_64',
         }
+        with self.assertRaises(ComponentUpgradeError) as ctx:
+            upgrader.validate_and_stage(archive_path)
+        self.assertEqual(ctx.exception.code, 'upgrade_checksum_failed')
 
-        upgrader.validate_and_stage(archive_path)
-        self.assertEqual(manifest['sha256'], expected_hash)
+        manifest_valid = dict(manifest_empty, sha256=expected_hash)
+        upgrader_valid = ComponentUpgrader(self.store, {'id': '5' * 32, 'payload': manifest_valid}, manifest_valid)
+        upgrader_valid.detection = upgrader.detection
+        upgrader_valid.validate_and_stage(archive_path)
+        self.assertEqual(manifest_valid['sha256'], expected_hash)
 
-        # 2. ComponentUpgradeJob.step(1) with missing sha256
+        # 2. ComponentUpgradeJob.step(1) with explicit sha256 and file:// inside store.directory succeeds
         payload = {
             'component': 'xray',
             'version': '26.9.9',
             'architecture': 'x86_64',
             'binaryName': 'binary',
             'url': f'file://{archive_path}',
+            'sha256': expected_hash,
         }
         job_req = {
             'version': 1,
@@ -654,15 +661,16 @@ class ComponentUpgradeResilienceTests(unittest.TestCase):
             zf.writestr('LICENSE', b'Mozilla Public License')
             zf.writestr('README.md', b'# Xray')
 
+        zip_sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
         request = {
             'id': 'd' * 32,
             'kind': 'component_upgrade_apply',
             'count': 6,
             'interval': 1,
             'fingerprint': 'e' * 64,
-            'payload': json.dumps({'component': 'xray', 'version': '26.11.9'}),
+            'payload': json.dumps({'component': 'xray', 'version': '26.11.9', 'sha256': zip_sha}),
         }
-        upgrader = ComponentUpgrader(self.store, request, {'component': 'xray', 'version': '26.11.9'})
+        upgrader = ComponentUpgrader(self.store, request, {'component': 'xray', 'version': '26.11.9', 'sha256': zip_sha})
         upgrader.detection = {
             'component': 'xray',
             'installed': True,
@@ -1147,6 +1155,31 @@ class ConfirmationWindowLifecycleTests(unittest.TestCase):
             _late_rollback(upgrader)
         self.assertEqual([c.kwargs for c in rollback.call_args_list], [{'restore_data': False}, {'restore_data': True, 'force': True}])
 
+    def test_late_rollback_falls_back_to_data_restore_when_binary_rollback_raises(self):
+        from component_upgrade import _late_rollback
+        upgrader = ComponentUpgrader(self.store, self.request, json.loads(self.request['payload']))
+        upgrader.backup_metadata = {'binaryPath': '/x', 'units': ['x-ui.service'], 'dbPath': '/db',
+                                    'probeBefore': {'vless:443': True}}
+        calls = []
+
+        def fake_rollback(self_u, restore_data=True, force=False):
+            calls.append({'restore_data': restore_data, 'force': force})
+            if not restore_data:
+                raise ComponentUpgradeError('upgrade_rollback_failed', detail='unit not active')
+            return True
+
+        with patch.object(ComponentUpgrader, 'rollback', fake_rollback):
+            _late_rollback(upgrader)
+        self.assertEqual(calls, [{'restore_data': False, 'force': False},
+                                 {'restore_data': True, 'force': True}])
+
+        # Without dbPath/configPath in backup metadata, the error must still propagate.
+        no_data = ComponentUpgrader(self.store, self.request, json.loads(self.request['payload']))
+        no_data.backup_metadata = {'binaryPath': '/x', 'units': ['mihomo.service']}
+        with patch.object(ComponentUpgrader, 'rollback', side_effect=ComponentUpgradeError('upgrade_rollback_failed', detail='unit not active')):
+            with self.assertRaises(ComponentUpgradeError):
+                _late_rollback(no_data)
+
     def test_expiry_waits_for_a_running_job(self):
         from component_upgrade import _wait_for_idle
         other = 'd' * 32
@@ -1484,3 +1517,107 @@ class OwnedPanelVersionSelfHealTests(unittest.TestCase):
         self.assertEqual(response['code'], 'ok')
         self.assertEqual(response['panelAccess']['panelVersion'], '3.11.0')
         self.assertEqual(response['panelAccess']['xrayVersion'], '26.10.21')
+
+
+class Med04UpgradeSecurityTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.root = Path(self.temp_dir.name)
+        (self.root / 'store').mkdir()
+        self.store = Store(self.root / 'store')
+        self.addCleanup(self.store.close)
+        (self.root / 'outside').mkdir()
+
+    def _job(self, job_id, payload):
+        req = {
+            'version': 1, 'action': 'submit', 'id': job_id,
+            'kind': 'component_upgrade_apply', 'count': 6, 'interval': 1,
+            'payload': json.dumps(payload), 'fingerprint': 'f' * 64,
+        }
+        self.store.db.execute(
+            'INSERT OR REPLACE INTO jobs VALUES (?,?,?,0,6,0,?)',
+            (job_id, json.dumps(req), 'running', time.time()),
+        )
+        self.store.db.commit()
+        return ComponentUpgradeJob(self.store, req)
+
+    def test_file_url_outside_allowed_dir_or_symlink_is_rejected(self):
+        outside = self.root / 'outside' / 'secret.tar.gz'
+        outside.write_bytes(b'secret-data')
+        sha = hashlib.sha256(outside.read_bytes()).hexdigest()
+
+        # Outside store.directory must be rejected.
+        job_out = self._job('1' * 32, {
+            'component': 'xray', 'version': '26.11.9',
+            'url': f'file://{outside}', 'sha256': sha,
+        })
+        with self.assertRaises(ComponentUpgradeError) as ctx:
+            job_out.step(1)
+        self.assertEqual(ctx.exception.code, 'upgrade_download_failed')
+
+        # Symlink inside store.directory must be rejected.
+        link = self.store.directory / 'linked.tar.gz'
+        link.symlink_to(outside)
+        job_link = self._job('2' * 32, {
+            'component': 'xray', 'version': '26.11.9',
+            'url': f'file://{link}', 'sha256': sha,
+        })
+        with self.assertRaises(ComponentUpgradeError) as ctx:
+            job_link.step(1)
+        self.assertEqual(ctx.exception.code, 'upgrade_download_failed')
+
+    def test_oversize_archive_data_rejected_before_b64decode(self):
+        import component_upgrade
+        oversize = 'A' * (getattr(component_upgrade, 'MAX_INLINE_ARCHIVE_B64', 16 * 1024 * 1024 * 4 // 3) + 4)
+        job = self._job('3' * 32, {
+            'component': 'xray', 'version': '26.11.9',
+            'archiveData': oversize, 'sha256': 'a' * 64,
+        })
+        with patch('component_upgrade.base64.b64decode') as decode_mock:
+            with self.assertRaises(ComponentUpgradeError) as ctx:
+                job.step(1)
+        self.assertEqual(ctx.exception.code, 'upgrade_download_failed')
+        decode_mock.assert_not_called()
+
+    def test_empty_or_missing_sha256_is_rejected_for_file_inline_and_stage(self):
+        import io
+        # Archive inside store.directory
+        inside = self.store.directory / 'valid.tar.gz'
+        with tarfile.open(inside, 'w:gz') as t:
+            data = b'new_bin'
+            info = tarfile.TarInfo('binary')
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+
+        # 1. file:// without sha256
+        job_file = self._job('4' * 32, {
+            'component': 'xray', 'version': '26.11.9',
+            'url': f'file://{inside}',
+        })
+        with self.assertRaises(ComponentUpgradeError) as ctx:
+            job_file.step(1)
+        self.assertEqual(ctx.exception.code, 'upgrade_checksum_failed')
+
+        # 2. archiveData without sha256
+        import base64
+        job_inline = self._job('5' * 32, {
+            'component': 'xray', 'version': '26.11.9',
+            'archiveData': base64.b64encode(inside.read_bytes()).decode('ascii'),
+            'sha256': '',
+        })
+        with self.assertRaises(ComponentUpgradeError) as ctx:
+            job_inline.step(1)
+        self.assertEqual(ctx.exception.code, 'upgrade_checksum_failed')
+
+        # 3. validate_and_stage without sha256
+        bin_file = self.root / 'binary'
+        bin_file.write_bytes(b'old')
+        upgrader = ComponentUpgrader(self.store, {'id': '6' * 32}, {
+            'component': 'xray', 'version': '26.11.9',
+            'architecture': 'x86_64', 'sha256': '', 'binaryName': 'binary',
+        })
+        upgrader.detection = {'installed': True, 'binaryPath': str(bin_file), 'arch': 'x86_64'}
+        with self.assertRaises(ComponentUpgradeError) as ctx:
+            upgrader.validate_and_stage(inside)
+        self.assertEqual(ctx.exception.code, 'upgrade_checksum_failed')

@@ -5,6 +5,7 @@ atomic binary replacement, canary healthcheck, and self-healing auto-rollback.
 """
 from __future__ import annotations
 
+import base64
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -53,6 +54,84 @@ class UnitHealthTarget:
 
 # The official 3x-ui layout; a module constant so tests can point it elsewhere.
 PANEL_BASE = Path('/usr/local/x-ui')
+
+MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
+MAX_INLINE_ARCHIVE_BYTES = 16 * 1024 * 1024
+MAX_INLINE_ARCHIVE_B64 = ((MAX_INLINE_ARCHIVE_BYTES + 2) // 3) * 4
+
+
+def _copy_local_archive(url, allowed_dir, dest_path, max_bytes=MAX_ARCHIVE_BYTES):
+    """Safely copy a ``file://`` archive strictly inside ``allowed_dir``.
+
+    Rejects relative/traversal paths, symlinks on any component, non-regular
+    files (FIFOs, devices, dirs), foreign ownership, and files exceeding
+    ``max_bytes``.
+    """
+    raw_path = url[len('file://'):]
+    if not raw_path or '\x00' in raw_path or not raw_path.startswith('/'):
+        raise ComponentUpgradeError(UpgradeEventCode.DOWNLOAD_FAILED, detail='unsafe_file_url')
+    pure = PurePosixPath(raw_path)
+    if '..' in pure.parts:
+        raise ComponentUpgradeError(UpgradeEventCode.DOWNLOAD_FAILED, detail='unsafe_file_url')
+    allowed_root = Path(allowed_dir).resolve()
+    local_file = Path(raw_path)
+    try:
+        rel = local_file.relative_to(allowed_root)
+    except ValueError:
+        try:
+            # Handle symlinked parent of allowed_dir (e.g. /var -> /private/var) without resolving local_file's tail.
+            rel = local_file.relative_to(Path(allowed_dir))
+        except ValueError:
+            raise ComponentUpgradeError(UpgradeEventCode.DOWNLOAD_FAILED, detail='unsafe_file_url') from None
+    if not rel.parts:
+        raise ComponentUpgradeError(UpgradeEventCode.DOWNLOAD_FAILED, detail='unsafe_file_url')
+    # Ensure no path component under allowed_root is a symlink.
+    cursor = allowed_root
+    for part in rel.parts:
+        cursor = cursor / part
+        try:
+            st = cursor.lstat()
+        except OSError:
+            raise ComponentUpgradeError(UpgradeEventCode.DOWNLOAD_FAILED, detail='unsafe_file_url') from None
+        if stat.S_ISLNK(st.st_mode):
+            raise ComponentUpgradeError(UpgradeEventCode.DOWNLOAD_FAILED, detail='unsafe_file_url')
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(str(cursor), flags)
+    except OSError:
+        raise ComponentUpgradeError(UpgradeEventCode.DOWNLOAD_FAILED, detail='unsafe_file_url') from None
+    temp = dest_path.with_name('.' + dest_path.name + '.' + secrets.token_hex(8) + '.tunhub-tmp')
+    try:
+        meta = os.fstat(fd)
+        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_size > max_bytes:
+            raise ComponentUpgradeError(UpgradeEventCode.DOWNLOAD_FAILED, detail='unsafe_file_url')
+        total = 0
+        out_fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+        try:
+            with os.fdopen(out_fd, 'wb') as out_stream:
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ComponentUpgradeError(UpgradeEventCode.DOWNLOAD_FAILED, detail='archive_too_large')
+                    out_stream.write(chunk)
+                out_stream.flush()
+                os.fsync(out_stream.fileno())
+            os.replace(str(temp), str(dest_path))
+        except BaseException:
+            try:
+                os.unlink(str(temp))
+            except OSError:
+                pass
+            raise
+    except ComponentUpgradeError:
+        raise
+    except OSError:
+        raise ComponentUpgradeError(UpgradeEventCode.DOWNLOAD_FAILED, detail='unsafe_file_url') from None
+    finally:
+        os.close(fd)
 
 SEMVER_REGEX = re.compile(
     r"v?(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
@@ -1236,8 +1315,14 @@ class ComponentUpgrader:
             raise ComponentUpgradeError(UpgradeEventCode.DOWNLOAD_MISSING)
 
         expected_sha = normalize_sha256(str(self.manifest.get('sha256') or ''))
+        if not expected_sha:
+            sha_record = self.work_dir / 'archive.sha256'
+            if sha_record.exists():
+                expected_sha = normalize_sha256(sha_record.read_text().strip())
+        if not expected_sha:
+            raise ComponentUpgradeError(UpgradeEventCode.CHECKSUM_FAILED, detail='missing_expected_digest')
         actual_sha = digest(archive).lower()
-        if expected_sha and actual_sha != expected_sha:
+        if actual_sha != expected_sha:
             raise ComponentUpgradeError(UpgradeEventCode.CHECKSUM_FAILED, detail='archive digest mismatch')
         self.manifest['sha256'] = actual_sha
 
@@ -1780,15 +1865,18 @@ class ComponentUpgradeJob:
             # Download or use staged archive
             self.archive_path.parent.mkdir(parents=True, exist_ok=True)
             expected_sha = normalize_sha256(str(self.payload.get('sha256') or ''))
+            sha_record = self.upgrader.work_dir / 'archive.sha256'
             actual_sha = None
+            allow_unpinned_no_sha = False
             if not self.archive_path.exists():
                 archive_url = self.payload.get('url')
                 if self.payload.get('source') == 'snapshot':
                     snapshot_archive(self.store.directory, self.upgrader.component, self.payload.get('version'), self.archive_path)
+                    allow_unpinned_no_sha = True
                 elif archive_url and archive_url.startswith('file://'):
-                    local_file = Path(archive_url[len('file://'):])
-                    if local_file.exists():
-                        atomic_file(self.archive_path, local_file.read_bytes())
+                    if not expected_sha:
+                        raise ComponentUpgradeError(UpgradeEventCode.CHECKSUM_FAILED, detail='missing_expected_digest')
+                    _copy_local_archive(archive_url, self.store.directory, self.archive_path)
                 elif archive_url and (archive_url.startswith('https://') or archive_url.startswith('http://')):
                     # Without a digest only an HTTPS release of the component's
                     # own upstream repository is accepted (never plain HTTP).
@@ -1796,15 +1884,34 @@ class ComponentUpgradeJob:
                         raise ComponentUpgradeError(UpgradeEventCode.CHECKSUM_FAILED, detail='missing_expected_digest')
                     actual_sha = download_verified_artifact(archive_url, self.archive_path, expected_sha,
                                                             require_https=not expected_sha)
+                    if not expected_sha:
+                        allow_unpinned_no_sha = True
                 elif 'archiveData' in self.payload:
-                    import base64
-                    atomic_file(self.archive_path, base64.b64decode(self.payload['archiveData']))
+                    raw_b64 = self.payload['archiveData']
+                    if not isinstance(raw_b64, str) or len(raw_b64) > MAX_INLINE_ARCHIVE_B64:
+                        raise ComponentUpgradeError(UpgradeEventCode.DOWNLOAD_FAILED, detail='archive_data_too_large')
+                    if not expected_sha:
+                        raise ComponentUpgradeError(UpgradeEventCode.CHECKSUM_FAILED, detail='missing_expected_digest')
+                    try:
+                        decoded = base64.b64decode(raw_b64, validate=True)
+                    except (ValueError, TypeError):
+                        raise ComponentUpgradeError(UpgradeEventCode.DOWNLOAD_FAILED, detail='invalid_archive_data') from None
+                    if len(decoded) > MAX_INLINE_ARCHIVE_BYTES:
+                        raise ComponentUpgradeError(UpgradeEventCode.DOWNLOAD_FAILED, detail='archive_data_too_large')
+                    atomic_file(self.archive_path, decoded)
+            else:
+                if not expected_sha and sha_record.exists():
+                    expected_sha = normalize_sha256(sha_record.read_text().strip())
             if not self.archive_path.exists():
                 raise ComponentUpgradeError(UpgradeEventCode.DOWNLOAD_MISSING, detail='Archive file missing after download')
             if actual_sha is None:
                 actual_sha = digest(self.archive_path).lower()
-            if expected_sha and actual_sha != expected_sha:
-                raise ComponentUpgradeError(UpgradeEventCode.CHECKSUM_FAILED, detail='archive digest mismatch')
+            if expected_sha:
+                if actual_sha != expected_sha:
+                    raise ComponentUpgradeError(UpgradeEventCode.CHECKSUM_FAILED, detail='archive digest mismatch')
+            elif not allow_unpinned_no_sha:
+                raise ComponentUpgradeError(UpgradeEventCode.CHECKSUM_FAILED, detail='missing_expected_digest')
+            atomic_file(sha_record, actual_sha.encode())
             self.payload['sha256'] = actual_sha
             self.upgrader.manifest['sha256'] = actual_sha
         elif checkpoint == 2:
@@ -2163,7 +2270,14 @@ def _late_rollback(upgrader, restore_data=False):
     if restore_data:
         upgrader.rollback(restore_data=True)
         return
-    upgrader.rollback(restore_data=False)
+    try:
+        upgrader.rollback(restore_data=False)
+    except ComponentUpgradeError:
+        meta = upgrader.backup_metadata or {}
+        if meta.get('dbPath') or meta.get('configPath'):
+            upgrader.rollback(restore_data=True, force=True)
+            return
+        raise
     meta = upgrader.backup_metadata or {}
     units = meta.get('units', [])
     before = meta.get('probeBefore') or {}

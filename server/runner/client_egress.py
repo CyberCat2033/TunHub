@@ -28,7 +28,8 @@ def load():
 
 
 def save(info):
-    atomic_file(STATE, canonical(info).encode())
+    with network.state_lock(STATE):
+        atomic_file(STATE, canonical(info).encode())
 
 
 def public(info=None):
@@ -55,10 +56,11 @@ def remember_tt_forward(path, original):
     The editor's private backup supplies the original on checkpoint replay.
     Existing enrollments retain their settings from before egress activation.
     """
-    info = load()
-    if info and info.get('enabled') and path not in info['ttOriginal']:
-        info['ttOriginal'][path] = original
-        save(info)
+    with network.state_lock(STATE):
+        info = load()
+        if info and info.get('enabled') and path not in info['ttOriginal']:
+            info['ttOriginal'][path] = original
+            atomic_file(STATE, canonical(info).encode())
 
 
 def forward(port):
@@ -344,14 +346,35 @@ class EgressApply:
         if value.get('tracksStart') and not value.get('started'):
             self.mark(value, 'rolledBack')
             return
-        api = panel_for(self.store, value['new']['panelId'])
-        apply_template(api, value['before'], read_template(api)[1], value['after'])
-        for item in value['tt']:
-            update_tt(self.store, item, item['forward'], [item['forward'], item['after']])
+        # Restore/remove TPROXY network rules BEFORE disabling TPROXY in Xray
+        # so AWG traffic cannot fall into a permanent blackhole if Xray or TT fails.
         restored = value['old'] or dict(enabled=False, panelId=value['new']['panelId'], phase='applied',
                                       interfaces=value['new']['interfaces'], transparentPort=value['new']['transparentPort'])
-        save(restored)
-        configure_network(restored, value['new'])
+        first_error = None
+        try:
+            save(restored)
+        except Exception as error:
+            if first_error is None:
+                first_error = error
+        try:
+            configure_network(restored, value['new'])
+        except Exception as error:
+            if first_error is None:
+                first_error = error
+        try:
+            api = panel_for(self.store, value['new']['panelId'])
+            apply_template(api, value['before'], read_template(api)[1], value['after'])
+        except Exception as error:
+            if first_error is None:
+                first_error = error
+        for item in value['tt']:
+            try:
+                update_tt(self.store, item, item['forward'], [item['forward'], item['after']])
+            except Exception as error:
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
         self.mark(value, 'rolledBack')
 
     def step(self, checkpoint):
@@ -387,7 +410,11 @@ class EgressApply:
                 verify_clients(self.store, info)
                 info['lastCheck'] = probe.check(info['socksPort'])
             info['phase'] = 'applied'
-            save(info)
+            with network.state_lock(STATE):
+                current = load()
+                if info['enabled'] and current and current.get('enabled'):
+                    info['interfaces'] = network.validate_interfaces([*info['interfaces'], *current.get('interfaces', [])])
+                atomic_file(STATE, canonical(info).encode())
         with self.store.db:
             code = ('egress_preparing', 'egress_applying', 'egress_checking')[checkpoint]
             self.store.checkpoint(self.req['id'], checkpoint + 1, code, 3)
@@ -406,6 +433,11 @@ def check(store, panel_id):
                           info['owned'], relay_routes(api, panel_id))
     if wanted['routing']['rules'] != template['routing']['rules']: raise EgressError('egress_conflict')
     verify_clients(store, info)
-    info['lastCheck'] = probe.check(info['socksPort'])
-    save(info)
-    return public(info)
+    checked = probe.check(info['socksPort'])
+    with network.state_lock(STATE):
+        current = load()
+        if not current or not current.get('enabled') or current['panelId'] != panel_id or current['phase'] != 'applied':
+            raise EgressError('egress_conflict')
+        current['lastCheck'] = checked
+        atomic_file(STATE, canonical(current).encode())
+        return public(current)

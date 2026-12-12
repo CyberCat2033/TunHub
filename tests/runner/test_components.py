@@ -277,6 +277,57 @@ class ComponentTests(unittest.TestCase):
             self.assertEqual(installer.abort(), 'cancelled')
         self.assertFalse(staging.exists())
 
+    def test_cross_worker_abort_and_timeout_escalate_to_sigkill_and_preserve_pid_until_exit(self):
+        # 1. Cross-worker abort (process not in BUILD_PROCESSES) escalates SIGTERM -> SIGKILL
+        #    and only removes build_pid.json once the process exits.
+        req, directory = self.build_job()
+        pid_file = directory / 'build_pid.json'
+        pid_file.write_text(json.dumps(dict(pid=55555, deadline=9999999999, identity=['boot', 123])))
+        signals_sent = []
+        alive = [True]
+
+        def fake_killpg(pgid, sig):
+            signals_sent.append((pgid, sig))
+            if sig == signal.SIGKILL:
+                alive[0] = False
+
+        installer = ComponentInstaller(self.store, req)
+        with patch('os.killpg', side_effect=fake_killpg), \
+             patch('components.same_process', side_effect=lambda p, i: alive[0]), \
+             patch('components.time.sleep'), \
+             patch('components.time.monotonic', side_effect=[0.0, 0.5, 3.0, 3.5, 4.0]), \
+             patch('components.safe_file'), patch('components.safe_directory'):
+            self.assertEqual(installer.abort(), 'cancelled')
+        self.assertEqual(signals_sent, [(55555, signal.SIGTERM), (55555, signal.SIGKILL)])
+        self.assertFalse(pid_file.exists())
+
+        # 2. If process refuses to die even after SIGKILL, build_pid.json must NOT be unlinked.
+        pid_file.write_text(json.dumps(dict(pid=55556, deadline=9999999999, identity=['boot', 124])))
+        signals_sent.clear()
+        with patch('os.killpg', side_effect=lambda pgid, sig: signals_sent.append((pgid, sig))), \
+             patch('components.same_process', return_value=True), \
+             patch('components.time.sleep'), \
+             patch('components.time.monotonic', side_effect=[0.0, 3.0, 3.0, 10.0]), \
+             patch('components.safe_file'), patch('components.safe_directory'):
+            installer.abort()
+        self.assertEqual(signals_sent, [(55556, signal.SIGTERM), (55556, signal.SIGKILL)])
+        self.assertTrue(pid_file.exists())
+
+        # 3. Cross-worker timeout in build() escalates SIGTERM -> SIGKILL before raising timeout error.
+        pid_file.write_text(json.dumps(dict(pid=55557, deadline=1, identity=['boot', 125])))
+        signals_sent.clear()
+        alive[0] = True
+        with patch('os.killpg', side_effect=fake_killpg), \
+             patch('components.same_process', side_effect=lambda p, i: alive[0]), \
+             patch('components.time.sleep'), \
+             patch('components.time.monotonic', side_effect=[0.0, 3.0, 3.1]), \
+             patch('components.safe_file'), patch('components.safe_directory'):
+            with self.assertRaises(ComponentError) as ctx:
+                installer.build()
+        self.assertEqual(ctx.exception.code, 'component_build_failed')
+        self.assertEqual(signals_sent, [(55557, signal.SIGTERM), (55557, signal.SIGKILL)])
+        self.assertFalse(pid_file.exists())
+
 
 class ChosenTrustTunnelLayoutTests(unittest.TestCase):
     """TrustTunnel 1.3 ships no setup_wizard (it is `trusttunnel_endpoint

@@ -53,6 +53,8 @@ def configure(action, name):
     data = json.loads(path.read_text())
     if type(data['port']) is not int or not 1 <= data['port'] <= 65535:
         raise ValueError('awg_invalid')
+    # Lock order: 1. awg_network (.network.lock) -> 2. egress_network.state_lock().
+    # egress_network never acquires .network.lock, preventing deadlocks.
     lock = open_lock(ROOT / '.network.lock')
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)

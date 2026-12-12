@@ -12,6 +12,7 @@ import platform
 import secrets
 import shutil
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -103,6 +104,27 @@ def sync_directory(path):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _set_db_web_base_path(db_path, base_path):
+    """Write webBasePath directly to x-ui.db so the secret path never enters /proc/<pid>/cmdline."""
+    safe_file(db_path, 64 * 1024 * 1024)
+    connection = sqlite3.connect(str(db_path), timeout=30)
+    try:
+        with connection:
+            cursor = connection.execute(
+                "UPDATE settings SET value = ? WHERE key = 'webBasePath'",
+                (base_path,),
+            )
+            if cursor.rowcount == 0:
+                connection.execute(
+                    "INSERT INTO settings (key, value) VALUES ('webBasePath', ?)",
+                    (base_path,),
+                )
+    except sqlite3.Error:
+        raise PanelError('panel_api_failed') from None
+    finally:
+        connection.close()
 
 
 def atomic_copy(source, path, mode=0o600, owner=None):
@@ -514,8 +536,9 @@ class PanelInstaller:
         # and replace it with ours: no secret on the command line, and the
         # panel answers only inside its private network namespace meanwhile.
         command([str(PANEL / 'x-ui'), 'setting', '-listenIP', '127.0.0.1',
-                 '-port', str(self.request['port']), '-webBasePath', access['basePath'],
+                 '-port', str(self.request['port']), '-webBasePath', '/',
                  '-username', 'admin', '-password', 'admin'], timeout=90)
+        _set_db_web_base_path(DATABASE / 'x-ui.db', access['basePath'])
         atomic_file(BOOT_UNIT, unit_source(True), 0o644)
         systemctl('daemon-reload')
         systemctl('start', BOOT_UNIT.name)

@@ -10,9 +10,13 @@ import tempfile
 import time
 
 from egress_config import EgressError
-from sysutil import run as sysutil_run
+from sysutil import run as sysutil_run, xray_binary
 
-BINARY = Path('/usr/local/x-ui/bin/xray-linux-amd64')
+BINARY = None
+
+
+def xray_path(panel_dir=Path('/usr/local/x-ui')):
+    return BINARY if BINARY is not None else xray_binary(panel_dir)
 
 
 def receive(sock, count):
@@ -76,8 +80,9 @@ def check(port):
 
 def validate(config):
     from panel import safe_file
-    safe_file(BINARY, 200 * 1024 * 1024)
-    result = sysutil_run([str(BINARY), 'run', '-test', '-config', 'stdin:'], input=json.dumps(config).encode(), timeout=20)
+    binary = xray_path()
+    safe_file(binary, 200 * 1024 * 1024)
+    result = sysutil_run([str(binary), 'run', '-test', '-config', 'stdin:'], input=json.dumps(config).encode(), timeout=20)
     if result.returncode: raise EgressError('egress_config_failed')
 
 
@@ -89,11 +94,12 @@ def outbound(connection, directory):
     config = dict(log=dict(loglevel='none'), inbounds=[dict(tag=SOCKS, listen='127.0.0.1', port=port,
         protocol='socks', settings=dict(auth='noauth', udp=True, ip='127.0.0.1'))], outbounds=[connection['outbound']])
     validate(config)
+    binary = xray_path()
     with tempfile.TemporaryDirectory(prefix='egress-probe-', dir=directory) as temp:
         path = Path(temp) / 'config.json'
         path.write_text(json.dumps(config)); path.chmod(0o600)
-        process = subprocess.Popen([str(BINARY), 'run', '-config', str(path)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, 'XRAY_LOCATION_ASSET': str(BINARY.parent)})
+        process = subprocess.Popen([str(binary), 'run', '-config', str(path)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, 'XRAY_LOCATION_ASSET': str(binary.parent)})
         try:
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:

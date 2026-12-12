@@ -168,11 +168,13 @@ class NoDirectExitTests(unittest.TestCase):
         for user in USERS: self.assertFalse(reachable(foreign, RELAY_TAG, user) & DIRECT)
 
     def test_check_reports_a_direct_rule_added_in_the_panel_later(self):
+        import tempfile
         template, owned = ordered('egress', 'relay')
         info = dict(enabled=True, panelId=PANEL, phase='applied', owned=owned, socksPort=1080, transparentPort=1081, uri=EXIT)
         current = {}
-        with patch.object(client_egress, 'load', lambda: copy.deepcopy(info)), \
-                patch.object(client_egress, 'save', lambda value: None), \
+        with tempfile.TemporaryDirectory() as tmpdir, \
+                patch.object(client_egress, 'STATE', Path(tmpdir) / 'client-egress.json'), \
+                patch.object(client_egress, 'load', lambda: copy.deepcopy(info)), \
                 patch.object(client_egress, 'panel_for', lambda *a: object()), \
                 patch.object(client_egress, 'read_template', lambda api: (copy.deepcopy(current['t']), '')), \
                 patch.object(client_egress, 'verify_clients', lambda *a: None), \

@@ -705,6 +705,8 @@ class AwgApply:
                     conf_path.unlink(missing_ok=True)
                     net_path.unlink(missing_ok=True)
                 else:
+                    prev = data.get('resources', {}).get(res_id)
+                    was_enabled = bool(prev and prev.get('spec', {}).get('enabled') and not prev.get('spec', {}).get('deleted'))
                     conf_b64, net_b64 = files_backup[res_id]
                     if net_b64 is not None:
                         atomic_file(net_path, base64.b64decode(net_b64))
@@ -712,7 +714,7 @@ class AwgApply:
                         net_path.unlink(missing_ok=True)
                     if conf_b64 is not None:
                         atomic_file(conf_path, base64.b64decode(conf_b64))
-                        try: command(['/usr/bin/systemctl', 'restart', unit])
+                        try: command(['/usr/bin/systemctl', 'restart' if was_enabled else 'stop', unit])
                         except Exception: pass
                     else:
                         conf_path.unlink(missing_ok=True)

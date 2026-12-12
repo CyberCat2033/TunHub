@@ -74,6 +74,48 @@ def minimum_version(component):
     return pinned.get('minimumVersion', pinned['version'])
 
 
+def _terminate_build_group(pid, identity=None, process=None, term_timeout=2.0, kill_timeout=5.0):
+    """Send SIGTERM to process group ``pid``, escalate to SIGKILL after ``term_timeout``,
+    and return True iff the process is confirmed terminated."""
+    if not isinstance(pid, int) or pid <= 1:
+        return True
+    if process is None and not same_process(pid, identity):
+        return True
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False if (process is None and same_process(pid, identity)) else True
+
+    def _wait_gone(timeout):
+        if process is not None:
+            try:
+                process.wait(timeout=timeout)
+                return True
+            except subprocess.TimeoutExpired:
+                return False
+            except (OSError, subprocess.SubprocessError):
+                return False
+        deadline = time.monotonic() + timeout
+        while True:
+            if not same_process(pid, identity):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+    if _wait_gone(term_timeout):
+        return True
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False if (process is None and same_process(pid, identity)) else True
+    return _wait_gone(kill_timeout)
+
+
 # X.Y.Z, and for TrustTunnel an upstream pre-release X.Y.Z-alpha|beta|rc[.N]
 # that the person chose explicitly (the app offers only stable ones as updates).
 VERSION = re.compile(r'([0-9]{1,4})\.([0-9]{1,4})\.([0-9]{1,10})(?:-(alpha|beta|rc)(?:\.([0-9]{1,4}))?)?')
@@ -616,13 +658,11 @@ class ComponentInstaller:
                     except (OSError, ValueError):
                         info = {}
                     pid = info.get('pid') if isinstance(info, dict) else None
-                    if same_process(pid, info.get('identity') if isinstance(info, dict) else None):
+                    identity = info.get('identity') if isinstance(info, dict) else None
+                    if same_process(pid, identity):
                         if self.cancelled() or time.time() > info.get('deadline', 0):
-                            try:
-                                os.killpg(pid, signal.SIGTERM)
-                            except OSError:
-                                pass
-                            state_file.unlink(missing_ok=True)
+                            if _terminate_build_group(pid, identity=identity):
+                                state_file.unlink(missing_ok=True)
                             raise ComponentError('cancelled' if self.cancelled() else 'component_build_failed')
                         return False
                     # The build ended while no worker watched it (restart or
@@ -646,17 +686,10 @@ class ComponentInstaller:
             else:
                 process, deadline = BUILD_PROCESSES[job_id]
                 if self.cancelled() or time.time() > deadline:
-                    try:
-                        os.killpg(process.pid, signal.SIGTERM)
-                        try:
-                            process.wait(timeout=2)
-                        except subprocess.TimeoutExpired:
-                            os.killpg(process.pid, signal.SIGKILL)
-                            process.wait(timeout=10)
-                    except (OSError, subprocess.SubprocessError):
-                        pass
+                    terminated = _terminate_build_group(process.pid, process=process)
                     BUILD_PROCESSES.pop(job_id, None)
-                    state_file.unlink(missing_ok=True)
+                    if terminated:
+                        state_file.unlink(missing_ok=True)
                     raise ComponentError('cancelled' if self.cancelled() else 'component_build_failed')
 
                 ret = process.poll()
@@ -930,26 +963,20 @@ class ComponentInstaller:
     def abort(self):
         job_id = self.request['id']
         proc_entry = BUILD_PROCESSES.pop(job_id, None)
+        terminated = True
         if proc_entry:
             process = proc_entry[0] if isinstance(proc_entry, tuple) else proc_entry
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait(timeout=10)
-            except (OSError, subprocess.SubprocessError):
-                pass
+            terminated = _terminate_build_group(process.pid, process=process)
         state_file = self.directory / 'build_pid.json'
         if state_file.exists():
             try:
                 info = json.loads(state_file.read_text())
-                if isinstance(info, dict) and same_process(info.get('pid'), info.get('identity')):
-                    os.killpg(info['pid'], signal.SIGTERM)
             except (OSError, ValueError):
-                pass
-            state_file.unlink(missing_ok=True)
+                info = None
+            if isinstance(info, dict) and same_process(info.get('pid'), info.get('identity')):
+                terminated = _terminate_build_group(info['pid'], identity=info.get('identity'))
+            if terminated:
+                state_file.unlink(missing_ok=True)
         # A private, unpublished staging copy never outlives its job.
         staging = self.root / 'versions' / ('.' + job_id)
         if staging.is_dir() and not staging.is_symlink():

@@ -8,6 +8,7 @@ import vless
 from managed_existing import derive, intent, user_enabled
 from observed_inbounds import object_field
 from panel_clients import converge, in_transition
+from sysutil import xray_binary
 from vless import VlessError, canonical, digest, normal, subset
 from vless_contract import SCHEMA
 
@@ -163,7 +164,7 @@ def build(store, p, r, old, current, preview=False, placed=None):
         for k in ('settings', 'streamSettings', 'sniffing'):
             config[k] = object_field(desired.get(k) or '{}')
         config['settings']['clients'] = [c for c in config['settings']['clients'] if c.get('enable', True)]
-        vless.command([str(vless.PANEL / 'bin/xray-linux-amd64'), 'run', '-test', '-config', 'stdin:'],
+        vless.command([str(xray_binary(vless.PANEL)), 'run', '-test', '-config', 'stdin:'],
                       input_data=canonical(dict(inbounds=[config], outbounds=[dict(protocol='freedom')])).encode())
     return intent(old, current, desired, clients, proxy)
 

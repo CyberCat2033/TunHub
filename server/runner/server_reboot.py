@@ -24,10 +24,10 @@ def load(path):
 
 def poll(store,req):
     path=record_path(store,req['id'])
-    if not path.exists():save(path,dict(boot=BOOT.read_text().strip(),created=time.time(),issued=False))
+    if not path.exists():save(path,dict(boot=BOOT.read_text().strip(),created=time.monotonic(),issued=False))
     value=load(path)
     if value['boot']!=BOOT.read_text().strip():return True
-    if value.get('failed') or time.time()-value['created']>180:raise RebootError()
+    if value.get('failed') or not 0<=time.monotonic()-value['created']<=180:raise RebootError()
     with store.db:
         if store.db.execute("SELECT 1 FROM jobs WHERE status IN ('planned','running') AND id != ?",(req['id'],)).fetchone():
             return False
@@ -52,8 +52,9 @@ def execute(store,key):
     try:
         fcntl.flock(lock,fcntl.LOCK_EX)
         value=load(path)
-        if value['issued'] or value['boot']!=BOOT.read_text().strip():return
-        if not 0<=time.time()-value['created']<=180:raise RebootError()
+        if value['issued'] or value.get('failed') or value['boot']!=BOOT.read_text().strip():return
+        if not 0<=time.monotonic()-value['created']<=180:
+            value['failed']=True;save(path,value);raise RebootError()
         value['issued']=True;save(path,value)
         try:command(['/usr/bin/systemctl','reboot'])
         except Exception:

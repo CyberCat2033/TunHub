@@ -507,6 +507,20 @@ def _rollback(job_id, info, force=False):
             save_info(job_id, info)
         else:
             verify_listeners(info['old_ports'], info['socket_activation'])
+        pending_ufw = info.get('ufw_allow_pending')
+        if pending_ufw:
+            port = pending_ufw.get('port')
+            before = pending_ufw.get('before') or {}
+            if type(port) is not int or not 1024 <= port <= 65535 or not isinstance(before, dict):
+                raise SshHardenError('ssh_harden_conflict')
+            changed = any(digest(content(snapshot(path))) != expected for path, expected in before.items())
+            if changed and Path('/usr/sbin/ufw').exists():
+                run(['/usr/sbin/ufw', 'delete', 'allow', f'{port}/tcp'], check=False)
+            for path, expected in before.items():
+                if digest(content(snapshot(path))) != expected:
+                    raise SshHardenError('ssh_harden_conflict')
+            info.pop('ufw_allow_pending', None)
+            save_info(job_id, info)
         for entry in info['files']:
             if entry['path'] in info['config_paths'] or entry['path'] == str(SOCKET_CONFIG):
                 continue
@@ -561,6 +575,14 @@ def check_job(store, job_id):
     return row
 
 
+def cleanup_secret_payload(store, job_id):
+    if re.fullmatch('[a-f0-9]{32}', job_id):
+        try:
+            (Path(store.directory) / ('job-secret-' + job_id + '.json')).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def record_terminal(store, job_id, info):
     if info['phase'] not in (*TERMINAL, 'rollback_failed'):
         return
@@ -571,6 +593,7 @@ def record_terminal(store, job_id, info):
         with store.db:
             store.db.execute('UPDATE jobs SET status=?,checkpoint=? WHERE id=?', (state, 7 if state == 'succeeded' else row['checkpoint'], job_id))
             store.event(job_id, event, 7 if state == 'succeeded' else row['checkpoint'], 7)
+    cleanup_secret_payload(store, job_id)
 
 
 class SshHardenJob:
@@ -598,6 +621,7 @@ class SshHardenJob:
                         with self.store.db:
                             self.store.db.execute("UPDATE jobs SET status='cancelled' WHERE id=?", (self.job_id,))
                             self.store.event(self.job_id, 'cancelled', 0, 7)
+                        cleanup_secret_payload(self.store, self.job_id)
                     return
                 checkpoint = row['checkpoint']
                 if checkpoint == 0:
@@ -629,6 +653,7 @@ class SshHardenJob:
                     with self.store.db:
                         self.store.db.execute("UPDATE jobs SET status='failed' WHERE id=?", (self.job_id,))
                         self.store.event(self.job_id, 'ssh_harden_failed', 0, 7)
+                    cleanup_secret_payload(self.store, self.job_id)
 
     def prepare(self):
         data = parse_payload(self.req, True)
@@ -669,6 +694,70 @@ class SshHardenJob:
         save_info(self.job_id, info)
         return info
 
+    @staticmethod
+    def _is_key_type(token):
+        return token.startswith(('ssh-', 'ecdsa-sha2-', 'sk-ssh-', 'sk-ecdsa-', 'rsa-sha2-'))
+
+    @classmethod
+    def _parse_authorized_key_line(cls, line):
+        """Return (has_command_option, (key_type, key_blob) or None) or None for comments/blanks."""
+        text = line.strip()
+        if not text or text.startswith('#'):
+            return None
+        tokens = []
+        i, n = 0, len(text)
+        while i < n and len(tokens) < 4:
+            while i < n and text[i] in ' \t':
+                i += 1
+            if i >= n:
+                break
+            start = i
+            in_quote = False
+            while i < n:
+                ch = text[i]
+                if in_quote:
+                    if ch == '\\' and i + 1 < n:
+                        i += 2
+                        continue
+                    if ch == '"':
+                        in_quote = False
+                else:
+                    if ch == '"':
+                        in_quote = True
+                    elif ch in ' \t':
+                        break
+                i += 1
+            tokens.append(text[start:i])
+        if len(tokens) < 2:
+            return None
+        if cls._is_key_type(tokens[0]):
+            return False, (tokens[0], tokens[1])
+        options = tokens[0]
+        has_command = False
+        j, m = 0, len(options)
+        while j < m:
+            opt_start = j
+            in_q = False
+            while j < m:
+                ch = options[j]
+                if in_q:
+                    if ch == '\\' and j + 1 < m:
+                        j += 2
+                        continue
+                    if ch == '"':
+                        in_q = False
+                else:
+                    if ch == '"':
+                        in_q = True
+                    elif ch == ',':
+                        break
+                j += 1
+            if options[opt_start:j].strip().lower().startswith('command='):
+                has_command = True
+            j += 1
+        identity = (tokens[1], tokens[2]) if len(tokens) >= 3 and cls._is_key_type(tokens[1]) else None
+        return has_command, identity
+
     def create_user(self, info):
         data = parse_payload(self.req, True)
         user = user_exists(info['username'])
@@ -678,11 +767,27 @@ class SshHardenJob:
         if not user or user.pw_uid == 0 or user.pw_gecos != info['user_marker'] or user.pw_dir != str(HOME_DIRECTORY / info['username']):
             raise SshHardenError('ssh_harden_conflict')
         keys = []
+        seen = set()
+        public_key = (data.get('publicKey') or '').strip()
+        if public_key:
+            keys.append(public_key)
+            parsed = self._parse_authorized_key_line(public_key)
+            if parsed and parsed[1] is not None:
+                seen.add(parsed[1])
         root_keys = ROOT_AUTH
         if root_keys.exists():
-            keys = content(snapshot(root_keys)).decode().splitlines()
-        if data.get('publicKey'):
-            keys.append(data['publicKey'])
+            for raw_line in content(snapshot(root_keys)).decode().splitlines():
+                parsed = self._parse_authorized_key_line(raw_line)
+                if parsed is None:
+                    continue
+                has_command, identity = parsed
+                if has_command:
+                    continue
+                if identity is not None:
+                    if identity in seen:
+                        continue
+                    seen.add(identity)
+                keys.append(raw_line.strip())
         if keys:
             directory = Path(user.pw_dir) / '.ssh'
             if directory.is_symlink():
@@ -706,15 +811,23 @@ class SshHardenJob:
             return
         if 'Status: active' not in run(['/usr/sbin/ufw', 'status']).stdout:
             return
+        # Persist the intent and before-digests BEFORE calling ufw allow so a
+        # crash between ufw allow and post-digest save can roll back cleanly.
+        ufw_paths = set(map(str, UFW_FILES))
+        before = {entry['path']: digest(content(entry)) for entry in info['files'] if entry['path'] in ufw_paths}
+        info['ufw_allow_pending'] = dict(port=info['port'], before=before)
+        save_info(self.job_id, info)
         # Whole-file snapshots preserve pre-existing rules. Only exact owned
         # post-images may be restored; concurrent firewall edits are a conflict.
         run(['/usr/sbin/ufw', 'allow', f"{info['port']}/tcp", 'comment', 'tunhub-ssh-' + self.job_id])
         for entry in info['files']:
-            if entry['path'] in map(str, UFW_FILES):
+            if entry['path'] in ufw_paths:
                 current = digest(content(snapshot(entry['path'])))
                 if current != digest(content(entry)):
-                    entry['allowed'].append(current)
+                    if current not in entry['allowed']:
+                        entry['allowed'].append(current)
                     info['ufw_changed'] = True
+        info.pop('ufw_allow_pending', None)
         save_info(self.job_id, info)
 
     @staticmethod
@@ -786,6 +899,7 @@ class SshHardenJob:
                 if row['status'] in ('planned', 'running', 'cancelled') and row['checkpoint'] == 0:
                     with store.db:
                         store.db.execute("UPDATE jobs SET status='cancelled',cancel=1 WHERE id=?", (req['id'],))
+                    cleanup_secret_payload(store, req['id'])
                     return dict(aborted=True, phase='rolled_back')
                 raise SshHardenError('ssh_harden_conflict')
             info = load_info(req['id'])

@@ -468,6 +468,8 @@ class TtApply:
                     for f in flist: f.unlink(missing_ok=True)
                     certificates.unbind(res_id)
                 else:
+                    prev = data.get('records', {}).get(res_id)
+                    was_enabled = bool(prev and prev.get('spec', {}).get('enabled') and not prev.get('spec', {}).get('deleted'))
                     for f, b64 in zip(flist, files_backup[res_id]):
                         if b64 is not None:
                             atomic_file(f, base64.b64decode(b64), 0o644 if f.suffix == '.service' else 0o600)
@@ -475,7 +477,7 @@ class TtApply:
                             f.unlink(missing_ok=True)
                     try:
                         run(['/usr/bin/systemctl', 'daemon-reload'])
-                        run(['/usr/bin/systemctl', 'restart', unit], timeout=30)
+                        run(['/usr/bin/systemctl', 'restart' if was_enabled else 'stop', unit], timeout=30)
                     except Exception: pass
                 (self.store.directory / ('tt-intent-' + req_id + '-' + res_id + '.json')).unlink(missing_ok=True)
 
