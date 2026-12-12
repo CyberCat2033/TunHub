@@ -99,6 +99,7 @@ class EgressFollower extends ChangeNotifier {
           await cachedEgress(exitId).catchError((_) => null) ?? const {};
       final origin = egress['origin'];
       if (egress['enabled'] == true &&
+          egress['mode'] != 'tor' &&
           origin is Map &&
           origin['server'] == serverId) {
         await follow(exitId);
@@ -164,8 +165,10 @@ class EgressFollower extends ChangeNotifier {
       if (info == null) return 'egress_follow_unreachable';
     }
     final origin = info['origin'];
-    // A turned off exit or a pasted link has nothing to follow.
-    if (info['enabled'] != true || origin is! Map) return null;
+    // A turned off exit, Tor exit, or a pasted link has nothing to follow.
+    if (info['enabled'] != true || info['mode'] == 'tor' || origin is! Map) {
+      return null;
+    }
     if (origin['server'] case final String server) sources[exitId] = server;
     final current = await _currentLink(exitId, origin, login);
     final uri = current.uri;
@@ -180,7 +183,10 @@ class EgressFollower extends ChangeNotifier {
       info = exit.egress;
       // Changed since this device last read it: not an exit to follow now.
       final now = info?['origin'];
-      if (info?['enabled'] != true || now is! Map || !mapEquals(now, origin)) {
+      if (info?['enabled'] != true ||
+          info?['mode'] == 'tor' ||
+          now is! Map ||
+          !mapEquals(now, origin)) {
         return null;
       }
       if (!behind(info)) return null;

@@ -4150,7 +4150,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get egressCatalog => 'Choose from servers';
 
   @override
-  String get egressTarget => 'Exit server';
+  String get egressTarget => 'Exit destination';
 
   @override
   String get egressAddress => 'Address reachable from this server';
@@ -4277,6 +4277,69 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get egressTtInherited =>
       'Client egress is enabled in the server settings. TrustTunnel uses it automatically.';
+
+  @override
+  String get egressTorTarget => 'Tor network (multi-hop)';
+
+  @override
+  String get egressTorSubtitle => 'Tor network · 3-hop';
+
+  @override
+  String egressTorSubtitleMs(int ms) {
+    return 'Tor network · 3-hop · $ms ms';
+  }
+
+  @override
+  String get egressTorWarningTitle => 'Non-DNS UDP is blocked · Higher latency';
+
+  @override
+  String get egressTorWarningBody =>
+      'All TCP traffic and DNS (port 53) exit through a 3-hop Tor circuit (~250–600 ms). QUIC (HTTP/3), WebRTC, and other UDP traffic are dropped to prevent IP leaks. .onion sites and bridges are not supported — use on a foreign VPS with direct Tor access.';
+
+  @override
+  String get egressTorChipActive => 'Active · TCP + DNS';
+
+  @override
+  String get egressTorChipUdpBlocked => 'Non-DNS UDP blocked';
+
+  @override
+  String egressTorChipRotated(String time) {
+    return 'Rotated $time';
+  }
+
+  @override
+  String get egressTorNewCircuit => 'New circuit';
+
+  @override
+  String egressTorCooldown(int seconds) {
+    return 'Wait ${seconds}s…';
+  }
+
+  @override
+  String get egressTorInstalling => 'Installing Tor package';
+
+  @override
+  String get egressTorBootstrapping => 'Bootstrapping Tor network';
+
+  @override
+  String get egressTorPackageFailed =>
+      'Could not install the Tor package. Check APT and free disk space on the server.';
+
+  @override
+  String get egressTorServiceFailed =>
+      'The isolated Tor service failed to start. Check the server logs.';
+
+  @override
+  String get egressTorBootstrapTimeout =>
+      'Tor did not finish bootstrapping in time. This VPS or ISP may block direct Tor connections (bridges are not supported).';
+
+  @override
+  String get egressTorControlFailed =>
+      'Could not communicate with the Tor control port.';
+
+  @override
+  String get egressTorNewnymCooldown =>
+      'Tor limits circuit changes to once every 10 seconds. Wait a moment and try again.';
 
   @override
   String get vpnIndividualTemplate => 'Individual base config';

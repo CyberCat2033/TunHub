@@ -1252,11 +1252,13 @@ class RunnerController extends ChangeNotifier {
 
   /// [origin] names the catalog inbound the link was issued from
   /// (`server`, `panelId`, `inboundId`), so later edits of it can follow.
+  /// [mode] selects `'vless'` (default) or `'tor'`.
   /// With [wait], true only once the job succeeded and [egress] is read
   /// again; a failed job leaves its last event code in [responseCode].
   Future<bool> applyEgress({
     required bool enabled,
     required String uri,
+    String mode = 'vless',
     int socksPort = 0,
     String? observedHash,
     Map<String, Object?>? origin,
@@ -1273,10 +1275,11 @@ class RunnerController extends ChangeNotifier {
         final payload = <String, Object?>{
           'panelId': panelAccess!.id,
           'enabled': enabled,
-          'uri': uri,
+          'mode': mode,
+          'uri': mode == 'tor' ? '' : uri,
           'socksPort': socksPort,
           'observedHash': expected ?? egress!['observedHash'],
-          'origin': ?origin,
+          if (mode != 'tor' && origin != null) 'origin': origin,
         };
         success = await _submitEgress(
           remote,
@@ -1301,6 +1304,8 @@ class RunnerController extends ChangeNotifier {
             'egress_preparing',
             'egress_applying',
             'egress_checking',
+            'egress_tor_installing',
+            'egress_tor_bootstrapping',
           };
           responseCode =
               job?.events
@@ -1315,6 +1320,29 @@ class RunnerController extends ChangeNotifier {
         await _readEgress(remote, token);
         await _save();
         success = true;
+      });
+    });
+    return success;
+  }
+
+  /// Requests a new Tor circuit (`SIGNAL NEWNYM`). Updates [egress] both on
+  /// success and on cooldown refusal so the UI shows the current countdown.
+  Future<bool> egressTorNewnym() async {
+    var success = false;
+    await requestAction(() async {
+      await _run((remote, token) async {
+        final result = await remote.request(
+          RunnerRequest.fromJson({'version': 1, 'action': 'egress_tor_newnym'}),
+          token,
+          sudoPassword: password(),
+        );
+        token.check();
+        responseCode = result.code;
+        if (result.egress != null) {
+          egress = result.egress;
+          await _save();
+        }
+        success = result.code == 'ok';
       });
     });
     return success;

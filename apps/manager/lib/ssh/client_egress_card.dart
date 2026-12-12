@@ -5,6 +5,7 @@ import 'package:tunhub_domain/tunhub_domain.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../app_strings.dart';
 import '../l10n/app_localizations.dart';
 import '../runner/panel_login_view.dart';
 import '../runner/egress_strings.dart';
@@ -34,7 +35,85 @@ class ClientEgressCard extends StatefulWidget {
 class _ClientEgressCardState extends State<ClientEgressCard> {
   bool opening = false;
   bool dialogOpen = false;
+  bool _rotating = false;
+  int _remainingCooldown = 0;
+  Timer? _cooldownTimer;
+  Map<String, dynamic>? _seenEgress;
   String? issue;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_syncTorCooldown);
+    _syncTorCooldown(notify: false);
+  }
+
+  @override
+  void didUpdateWidget(ClientEgressCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_syncTorCooldown);
+      widget.controller.addListener(_syncTorCooldown);
+      _seenEgress = null;
+    }
+    _syncTorCooldown(notify: false);
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_syncTorCooldown);
+    _cooldownTimer?.cancel();
+    super.dispose();
+  }
+
+  void _syncTorCooldown({bool notify = true}) {
+    final info = widget.controller.egress;
+    if (identical(info, _seenEgress)) return;
+    _seenEgress = info;
+    final tor = info?['enabled'] == true && info?['mode'] == 'tor'
+        ? info!['tor'] as Map?
+        : null;
+    final raw = tor?['cooldownSec'];
+    final next = raw is int && raw > 0 ? raw : 0;
+    _cooldownTimer?.cancel();
+    _cooldownTimer = null;
+    if (next > 0) {
+      _cooldownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted) return;
+        setState(() {
+          if (_remainingCooldown > 0) _remainingCooldown--;
+          if (_remainingCooldown <= 0) {
+            _cooldownTimer?.cancel();
+            _cooldownTimer = null;
+          }
+        });
+      });
+    }
+    if (_remainingCooldown != next) {
+      if (notify && mounted) {
+        setState(() => _remainingCooldown = next);
+      } else {
+        _remainingCooldown = next;
+      }
+    }
+  }
+
+  Future<void> _rotateCircuit() async {
+    setState(() {
+      _rotating = true;
+      issue = null;
+    });
+    try {
+      final ok = await widget.controller.egressTorNewnym();
+      if (!ok && mounted) {
+        setState(
+          () => issue = widget.controller.responseCode ?? 'egress_failed',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _rotating = false);
+    }
+  }
 
   Future<void> configure() async {
     setState(() {
@@ -89,6 +168,7 @@ class _ClientEgressCardState extends State<ClientEgressCard> {
       await configure();
       return;
     }
+    setState(() => issue = null);
     final c = widget.controller;
     final ok = await c.applyEgress(enabled: false, uri: '');
     if (ok) {
@@ -122,12 +202,17 @@ class _ClientEgressCardState extends State<ClientEgressCard> {
       final c = widget.controller, l = AppLocalizations.of(context);
       final info = c.egress;
       final enabled = info?['enabled'] == true;
+      final isTor = enabled && info?['mode'] == 'tor';
+      final tor = isTor && info?['tor'] is Map ? info!['tor'] as Map : null;
+      final tcpMs = (info?['lastCheck'] as Map?)?['tcpMs'];
+      final changedAt = tor?['circuitChangedAt'];
       final job = c.jobs.where((j) => j.kind == 'egress_apply').firstOrNull;
       final follower = widget.catalog?.egressFollower;
       final following = follower?.running(c.serverId) == true;
       // Only an exit issued from a catalog inbound can fall behind it.
       final stale =
           enabled &&
+          !isTor &&
           info?['origin'] is Map &&
           follower?.stale.containsKey(c.serverId) == true;
       final busy =
@@ -137,6 +222,7 @@ class _ClientEgressCardState extends State<ClientEgressCard> {
           c.busy ||
           c.actionPending ||
           job?.terminal == false;
+      final cardBusy = busy && !_rotating;
       final jobLabel = job == null || job.status == 'succeeded'
           ? null
           : job.events.isNotEmpty
@@ -157,15 +243,77 @@ class _ClientEgressCardState extends State<ClientEgressCard> {
           ),
         // A finished apply needs no line; a running or failed one
         // does, with the ring while work on this card runs.
-        if (jobLabel != null || busy && !dialogOpen)
+        if (jobLabel != null || cardBusy && !dialogOpen)
           Padding(
             padding: const EdgeInsets.only(top: 8),
             child: AppBusyLine(
-              busy: busy && !dialogOpen,
+              busy: cardBusy && !dialogOpen,
               keepLabel: jobLabel != null,
               label: jobLabel ?? l.serverBusyRequest,
             ),
           ),
+        if (isTor && !cardBusy && job?.terminal != false) ...[
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                StatusChip(
+                  label: l.egressTorChipActive,
+                  icon: Icons.check_circle_outline,
+                ),
+                StatusChip(
+                  label: l.egressTorChipUdpBlocked,
+                  icon: Icons.warning_amber_outlined,
+                  warning: true,
+                ),
+                if (changedAt is num && changedAt > 0)
+                  StatusChip(
+                    label: l.egressTorChipRotated(
+                      l.formatRecentDateTime(
+                        DateTime.fromMillisecondsSinceEpoch(
+                          (changedAt * 1000).round(),
+                        ),
+                      ),
+                    ),
+                    icon: Icons.schedule,
+                  ),
+              ],
+            ),
+          ),
+          if (tor != null && tor['serviceActive'] == false)
+            AppNotice(
+              key: const ValueKey('client-egress-tor-inactive'),
+              message: l.egressTorServiceFailed,
+              error: true,
+              margin: const EdgeInsets.only(top: 8),
+            ),
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: GestureDetector(
+                onTap: () {},
+                excludeFromSemantics: true,
+                child: FilledButton.tonalIcon(
+                  key: const ValueKey('client-egress-newnym'),
+                  onPressed: (!ready || _remainingCooldown > 0)
+                      ? null
+                      : _rotateCircuit,
+                  icon: _rotating
+                      ? const AppBusyIcon()
+                      : const Icon(Icons.refresh),
+                  label: Text(
+                    _remainingCooldown > 0
+                        ? l.egressTorCooldown(_remainingCooldown)
+                        : l.egressTorNewCircuit,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
         if (stale)
           AppNotice(
             key: const ValueKey('client-egress-stale'),
@@ -200,13 +348,20 @@ class _ClientEgressCardState extends State<ClientEgressCard> {
         child: ResourceTile(
           key: const ValueKey('client-egress-card'),
           storageId: 'client-egress',
-          leading: const Icon(Icons.alt_route),
+          leading: Icon(
+            isTor ? Icons.hub_outlined : Icons.alt_route,
+            color: isTor ? Theme.of(context).colorScheme.primary : null,
+          ),
           title: l.egressTitle,
           subtitle: info == null
               ? l.egressUnknown
-              : enabled
-              ? '${info['name']}'
-              : l.egressDirect,
+              : !enabled
+              ? l.egressDirect
+              : isTor
+              ? (tcpMs is int
+                    ? l.egressTorSubtitleMs(tcpMs)
+                    : l.egressTorSubtitle)
+              : '${info['name']}',
           chevron: true,
           onTap: ready ? configure : null,
           tapHint: l.egressConfigure,
@@ -245,25 +400,41 @@ class ClientEgressForm extends StatefulWidget {
 class _ClientEgressFormState extends State<ClientEgressForm> {
   final uri = TextEditingController(), socks = TextEditingController();
   static const externalChoice = 'vless://';
-  bool visible = false, busy = false, applying = false, fromCatalog = false;
+  static const torChoice = 'tor';
+  bool visible = false,
+      busy = false,
+      applying = false,
+      fromCatalog = false,
+      useTor = false;
   String? target, issue;
   int? inbound;
   late final String observedHash;
   List<Map> inbounds = [];
 
+  String get _selectedTarget => useTor
+      ? torChoice
+      : fromCatalog
+      ? (target ?? '')
+      : externalChoice;
+
   @override
   void initState() {
     super.initState();
-    observedHash = widget.controller.egress!['observedHash'] as String;
-    uri.text = widget.controller.egress?['uri'] as String? ?? '';
-    final savedPort = widget.controller.egress?['socksPort'] as int?;
+    final saved = widget.controller.egress;
+    observedHash = saved!['observedHash'] as String;
+    uri.text = saved['uri'] as String? ?? '';
+    final savedPort = saved['socksPort'] as int?;
     socks.text = '${savedPort != null && savedPort > 0 ? savedPort : 1080}';
-    fromCatalog =
-        uri.text.isEmpty &&
-        (widget.catalog?.servers.any(
-              (s) => s.id != widget.controller.serverId,
-            ) ??
-            false);
+    final hasServers =
+        widget.catalog?.servers.any(
+          (s) => s.id != widget.controller.serverId,
+        ) ??
+        false;
+    if (saved['enabled'] == true && saved['mode'] == torChoice) {
+      useTor = true;
+    } else if (uri.text.isEmpty && hasServers) {
+      fromCatalog = true;
+    }
   }
 
   @override
@@ -286,19 +457,29 @@ class _ClientEgressFormState extends State<ClientEgressForm> {
   }
 
   Future<void> selectServer(String? id) async {
+    if (id == torChoice || id == externalChoice || id == null) {
+      setState(() {
+        useTor = id == torChoice;
+        fromCatalog = false;
+        target = null;
+        inbound = null;
+        inbounds = [];
+        busy = false;
+        issue = null;
+      });
+      return;
+    }
     setState(() {
-      fromCatalog = id != externalChoice;
-      target = fromCatalog ? id : null;
+      useTor = false;
+      fromCatalog = true;
+      target = id;
       inbound = null;
       inbounds = [];
       busy = true;
       issue = null;
     });
     try {
-      if (!fromCatalog ||
-          id == null ||
-          !await widget.catalog!.connectForAction(id) ||
-          !mounted) {
+      if (!await widget.catalog!.connectForAction(id) || !mounted) {
         return;
       }
       final runner = widget.catalog!.sessionFor(id)!.runner;
@@ -345,52 +526,63 @@ class _ClientEgressFormState extends State<ClientEgressForm> {
         setState(() => issue = 'egress_port_busy');
         return;
       }
-      if (fromCatalog) {
-        final remote = target == null
-            ? null
-            : widget.catalog?.sessionFor(target!)?.runner;
-        final row = inbounds.where((r) => r['id'] == inbound).firstOrNull;
-        if (remote == null || row == null) {
+      final bool ok;
+      if (useTor) {
+        ok = await widget.controller.applyEgress(
+          enabled: true,
+          mode: torChoice,
+          uri: '',
+          socksPort: port,
+          observedHash: observedHash,
+        );
+      } else {
+        if (fromCatalog) {
+          final remote = target == null
+              ? null
+              : widget.catalog?.sessionFor(target!)?.runner;
+          final row = inbounds.where((r) => r['id'] == inbound).firstOrNull;
+          if (remote == null || row == null) {
+            setState(() => issue = 'egress_invalid');
+            return;
+          }
+          final destination = clientEgressDestination(
+            row: row,
+            resource: inboundResource(row),
+            sshHost: widget.catalog!.sessionFor(target!)!.host.text.trim(),
+          );
+          final issued = await remote.createEgressAccess(
+            source: widget.controller.serverId,
+            inboundId: inbound!,
+            endpoint: destination.host,
+            externalPort: destination.port,
+          );
+          if (!mounted) return;
+          if (issued == null) {
+            setState(() => issue = remote.responseCode ?? 'egress_failed');
+            return;
+          }
+          final label =
+              '${widget.catalog!.serverDisplayName(target!)} · ${inboundLabel(inbounds.firstWhere((r) => r['id'] == inbound))}';
+          link = namedShareLink(issued, label);
+          uri.text = link;
+          origin = {
+            'server': target,
+            'panelId': remote.panelAccess!.id,
+            'inboundId': inbound,
+          };
+        }
+        if (!validEgressLink(link)) {
           setState(() => issue = 'egress_invalid');
           return;
         }
-        final destination = clientEgressDestination(
-          row: row,
-          resource: inboundResource(row),
-          sshHost: widget.catalog!.sessionFor(target!)!.host.text.trim(),
+        ok = await widget.controller.applyEgress(
+          enabled: true,
+          uri: link,
+          socksPort: port,
+          observedHash: observedHash,
+          origin: origin,
         );
-        final issued = await remote.createEgressAccess(
-          source: widget.controller.serverId,
-          inboundId: inbound!,
-          endpoint: destination.host,
-          externalPort: destination.port,
-        );
-        if (!mounted) return;
-        if (issued == null) {
-          setState(() => issue = remote.responseCode ?? 'egress_failed');
-          return;
-        }
-        final label =
-            '${widget.catalog!.serverDisplayName(target!)} · ${inboundLabel(inbounds.firstWhere((r) => r['id'] == inbound))}';
-        link = namedShareLink(issued, label);
-        uri.text = link;
-        origin = {
-          'server': target,
-          'panelId': remote.panelAccess!.id,
-          'inboundId': inbound,
-        };
       }
-      if (!validEgressLink(link)) {
-        setState(() => issue = 'egress_invalid');
-        return;
-      }
-      final ok = await widget.controller.applyEgress(
-        enabled: true,
-        uri: link,
-        socksPort: port,
-        observedHash: observedHash,
-        origin: origin,
-      );
       if (!mounted) return;
       if (ok || widget.controller.pending?.json['kind'] == 'egress_apply') {
         unawaited(
@@ -423,22 +615,30 @@ class _ClientEgressFormState extends State<ClientEgressForm> {
         content: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (servers.isNotEmpty) ...[
-              AppSelectField<String>(
-                key: const ValueKey('client-egress-server'),
-                value: fromCatalog ? target ?? '' : externalChoice,
-                label: l.egressTarget,
-                motion: widget.motion,
-                options: [
-                  for (final server in servers)
-                    (server.id, widget.catalog!.serverDisplayName(server.id)),
-                  (externalChoice, l.egressLink),
-                ],
-                onChanged: busy ? null : selectServer,
-              ),
-              const SizedBox(height: 16),
-            ],
-            if (fromCatalog) ...[
+            AppSelectField<String>(
+              key: const ValueKey('client-egress-server'),
+              value: _selectedTarget,
+              label: l.egressTarget,
+              motion: widget.motion,
+              options: [
+                for (final server in servers)
+                  (server.id, widget.catalog!.serverDisplayName(server.id)),
+                (externalChoice, l.egressLink),
+                (torChoice, l.egressTorTarget),
+              ],
+              onChanged: busy ? null : selectServer,
+            ),
+            const SizedBox(height: 16),
+            if (useTor)
+              AppNotice(
+                key: const ValueKey('client-egress-tor-warning'),
+                warning: true,
+                icon: Icons.warning_amber_outlined,
+                title: l.egressTorWarningTitle,
+                message: l.egressTorWarningBody,
+                margin: EdgeInsets.zero,
+              )
+            else if (fromCatalog) ...[
               AppSelectField<int?>(
                 key: const ValueKey('client-egress-inbound'),
                 value: inbound,

@@ -142,6 +142,8 @@ void main() {
           'egress_preparing': l.egressPreparing,
           'egress_applying': l.egressApplying,
           'egress_checking': l.egressChecking,
+          'egress_tor_installing': l.egressTorInstalling,
+          'egress_tor_bootstrapping': l.egressTorBootstrapping,
           'relay_preparing': l.relayPreparing,
           'relay_applying': l.relayApplying,
           'relay_checking': l.egressChecking,
@@ -151,6 +153,10 @@ void main() {
           expect(runnerEventLabel(l, key), value, reason: key);
         }
         expect(runnerKnownErrorLabel(l, 'ssh_harden_testing'), isNull);
+        expect(
+          runnerKnownErrorLabel(l, 'egress_tor_installing'),
+          l.egressFailed,
+        );
         // Unknown: no shared answer, each caller keeps its own default.
         expect(runnerKnownErrorLabel(l, 'no_such_code'), isNull);
         expect(runnerCodeLabel(l, 'no_such_code'), l.runnerInvalidResponse);

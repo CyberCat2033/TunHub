@@ -1936,15 +1936,17 @@ class StatusChip extends StatelessWidget {
     required this.label,
     required this.icon,
     this.error = false,
+    this.warning = false,
     super.key,
   });
   final String label;
   final IconData icon;
   final bool error;
+  final bool warning;
 
   @override
   Widget build(BuildContext context) =>
-      AppBadge(label: label, icon: icon, error: error);
+      AppBadge(label: label, icon: icon, error: error, warning: warning);
 }
 
 /// A titled card with padded content. Shares its layout with
@@ -2672,32 +2674,42 @@ class AppBadge extends StatelessWidget {
     required this.label,
     this.icon,
     this.error = false,
+    this.warning = false,
     super.key,
   });
   final String label;
   final IconData? icon;
   final bool error;
+  final bool warning;
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final foreground = error
         ? colors.onErrorContainer
+        : warning
+        ? colors.onTertiaryContainer
         : colors.onSurfaceVariant;
+    final background = error
+        ? colors.errorContainer
+        : warning
+        ? colors.tertiaryContainer
+        : colors.surfaceContainerHigh;
+    final iconColor = error
+        ? colors.onErrorContainer
+        : warning
+        ? colors.onTertiaryContainer
+        : colors.primary;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       decoration: BoxDecoration(
-        color: error ? colors.errorContainer : colors.surfaceContainerHigh,
+        color: background,
         borderRadius: BorderRadius.circular(8),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           if (icon != null) ...[
-            Icon(
-              icon,
-              size: 16,
-              color: error ? colors.onErrorContainer : colors.primary,
-            ),
+            Icon(icon, size: 16, color: iconColor),
             const SizedBox(width: 4),
           ],
           Flexible(
@@ -3344,6 +3356,7 @@ class AppNotice extends StatelessWidget {
     required this.message,
     this.title,
     this.error = false,
+    this.warning = false,
     this.icon = Icons.info_outline,
     this.action,
     this.margin = const EdgeInsets.only(bottom: 12),
@@ -3355,6 +3368,7 @@ class AppNotice extends StatelessWidget {
   /// Optional heading above [message], for notices that recommend an action.
   final String? title;
   final bool error;
+  final bool warning;
   final IconData icon;
   final Widget? action;
 
@@ -3367,6 +3381,21 @@ class AppNotice extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    final background = error
+        ? colors.errorContainer
+        : warning
+        ? colors.tertiaryContainer
+        : colors.surfaceContainerHigh;
+    final foreground = error
+        ? colors.onErrorContainer
+        : warning
+        ? colors.onTertiaryContainer
+        : colors.onSurface;
+    final iconColor = error
+        ? colors.onErrorContainer
+        : warning
+        ? colors.onTertiaryContainer
+        : colors.primary;
     return Padding(
       padding: margin,
       child: Semantics(
@@ -3374,7 +3403,7 @@ class AppNotice extends StatelessWidget {
         liveRegion: liveRegion,
         child: DecoratedBox(
           decoration: BoxDecoration(
-            color: error ? colors.errorContainer : colors.surfaceContainerHigh,
+            color: background,
             borderRadius: BorderRadius.circular(16),
           ),
           child: Padding(
@@ -3385,7 +3414,7 @@ class AppNotice extends StatelessWidget {
                 Icon(
                   error ? Icons.error_outline : icon,
                   size: 21,
-                  color: error ? colors.onErrorContainer : colors.primary,
+                  color: iconColor,
                 ),
                 const SizedBox(width: 12),
                 Expanded(
@@ -3397,21 +3426,16 @@ class AppNotice extends StatelessWidget {
                           padding: const EdgeInsets.only(bottom: 4),
                           child: Text(
                             title,
-                            style: Theme.of(context).textTheme.titleSmall
-                                ?.copyWith(
-                                  color: error
-                                      ? colors.onErrorContainer
-                                      : colors.onSurface,
-                                ),
+                            style: Theme.of(
+                              context,
+                            ).textTheme.titleSmall?.copyWith(color: foreground),
                           ),
                         ),
                       Text(
                         message,
-                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                          color: error
-                              ? colors.onErrorContainer
-                              : colors.onSurface,
-                        ),
+                        style: Theme.of(
+                          context,
+                        ).textTheme.bodyMedium?.copyWith(color: foreground),
                       ),
                       if (action case final action?)
                         Padding(

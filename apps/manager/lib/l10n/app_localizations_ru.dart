@@ -4159,7 +4159,7 @@ class AppLocalizationsRu extends AppLocalizations {
   String get egressCatalog => 'Выбрать из серверов';
 
   @override
-  String get egressTarget => 'Выходной сервер';
+  String get egressTarget => 'Куда направить выход';
 
   @override
   String get egressAddress => 'Адрес для подключения с этого сервера';
@@ -4286,6 +4286,70 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get egressTtInherited =>
       'Выход через другой сервер включён в настройках сервера. TrustTunnel использует его автоматически.';
+
+  @override
+  String get egressTorTarget => 'Сеть Tor (3 узла)';
+
+  @override
+  String get egressTorSubtitle => 'Сеть Tor · 3 узла';
+
+  @override
+  String egressTorSubtitleMs(int ms) {
+    return 'Сеть Tor · 3 узла · $ms мс';
+  }
+
+  @override
+  String get egressTorWarningTitle =>
+      'UDP (кроме DNS) заблокирован · Выше задержка';
+
+  @override
+  String get egressTorWarningBody =>
+      'Весь TCP-трафик и DNS (порт 53) идут через 3-узловую цепочку Tor (~250–600 мс). QUIC (HTTP/3), WebRTC и прочий UDP блокируются для защиты от утечки IP. Сайты .onion и мосты не поддерживаются — используйте на зарубежном VPS с прямым доступом к Tor.';
+
+  @override
+  String get egressTorChipActive => 'Активен · TCP + DNS';
+
+  @override
+  String get egressTorChipUdpBlocked => 'UDP (кроме DNS) заблокирован';
+
+  @override
+  String egressTorChipRotated(String time) {
+    return 'Цепочка: $time';
+  }
+
+  @override
+  String get egressTorNewCircuit => 'Сменить цепочку';
+
+  @override
+  String egressTorCooldown(int seconds) {
+    return 'Подождите $seconds с…';
+  }
+
+  @override
+  String get egressTorInstalling => 'Установка пакета Tor';
+
+  @override
+  String get egressTorBootstrapping => 'Подключение к сети Tor';
+
+  @override
+  String get egressTorPackageFailed =>
+      'Не удалось установить пакет Tor. Проверьте APT и свободное место на сервере.';
+
+  @override
+  String get egressTorServiceFailed =>
+      'Не удалось запустить изолированную службу Tor. Проверьте журнал сервера.';
+
+  @override
+  String get egressTorBootstrapTimeout =>
+      'Tor не успел подключиться к сети. Возможно, этот VPS или провайдер блокирует прямое подключение к Tor (мосты не поддерживаются).';
+
+  @override
+  String get egressTorControlFailed =>
+      'Не удалось связаться с управляющим портом Tor.';
+
+  @override
+  String get egressTorNewnymCooldown =>
+      'Tor ограничивает смену цепочки до одного раза в 10 секунд. Подождите немного и повторите.';
 
   @override
   String get vpnIndividualTemplate => 'Индивидуальный базовый конфиг';

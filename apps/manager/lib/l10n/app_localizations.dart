@@ -7241,7 +7241,7 @@ abstract class AppLocalizations {
   /// No description provided for @egressTarget.
   ///
   /// In en, this message translates to:
-  /// **'Exit server'**
+  /// **'Exit destination'**
   String get egressTarget;
 
   /// No description provided for @egressAddress.
@@ -7447,6 +7447,108 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Client egress is enabled in the server settings. TrustTunnel uses it automatically.'**
   String get egressTtInherited;
+
+  /// No description provided for @egressTorTarget.
+  ///
+  /// In en, this message translates to:
+  /// **'Tor network (multi-hop)'**
+  String get egressTorTarget;
+
+  /// No description provided for @egressTorSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Tor network · 3-hop'**
+  String get egressTorSubtitle;
+
+  /// No description provided for @egressTorSubtitleMs.
+  ///
+  /// In en, this message translates to:
+  /// **'Tor network · 3-hop · {ms} ms'**
+  String egressTorSubtitleMs(int ms);
+
+  /// No description provided for @egressTorWarningTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Non-DNS UDP is blocked · Higher latency'**
+  String get egressTorWarningTitle;
+
+  /// No description provided for @egressTorWarningBody.
+  ///
+  /// In en, this message translates to:
+  /// **'All TCP traffic and DNS (port 53) exit through a 3-hop Tor circuit (~250–600 ms). QUIC (HTTP/3), WebRTC, and other UDP traffic are dropped to prevent IP leaks. .onion sites and bridges are not supported — use on a foreign VPS with direct Tor access.'**
+  String get egressTorWarningBody;
+
+  /// No description provided for @egressTorChipActive.
+  ///
+  /// In en, this message translates to:
+  /// **'Active · TCP + DNS'**
+  String get egressTorChipActive;
+
+  /// No description provided for @egressTorChipUdpBlocked.
+  ///
+  /// In en, this message translates to:
+  /// **'Non-DNS UDP blocked'**
+  String get egressTorChipUdpBlocked;
+
+  /// No description provided for @egressTorChipRotated.
+  ///
+  /// In en, this message translates to:
+  /// **'Rotated {time}'**
+  String egressTorChipRotated(String time);
+
+  /// No description provided for @egressTorNewCircuit.
+  ///
+  /// In en, this message translates to:
+  /// **'New circuit'**
+  String get egressTorNewCircuit;
+
+  /// No description provided for @egressTorCooldown.
+  ///
+  /// In en, this message translates to:
+  /// **'Wait {seconds}s…'**
+  String egressTorCooldown(int seconds);
+
+  /// No description provided for @egressTorInstalling.
+  ///
+  /// In en, this message translates to:
+  /// **'Installing Tor package'**
+  String get egressTorInstalling;
+
+  /// No description provided for @egressTorBootstrapping.
+  ///
+  /// In en, this message translates to:
+  /// **'Bootstrapping Tor network'**
+  String get egressTorBootstrapping;
+
+  /// No description provided for @egressTorPackageFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not install the Tor package. Check APT and free disk space on the server.'**
+  String get egressTorPackageFailed;
+
+  /// No description provided for @egressTorServiceFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'The isolated Tor service failed to start. Check the server logs.'**
+  String get egressTorServiceFailed;
+
+  /// No description provided for @egressTorBootstrapTimeout.
+  ///
+  /// In en, this message translates to:
+  /// **'Tor did not finish bootstrapping in time. This VPS or ISP may block direct Tor connections (bridges are not supported).'**
+  String get egressTorBootstrapTimeout;
+
+  /// No description provided for @egressTorControlFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not communicate with the Tor control port.'**
+  String get egressTorControlFailed;
+
+  /// No description provided for @egressTorNewnymCooldown.
+  ///
+  /// In en, this message translates to:
+  /// **'Tor limits circuit changes to once every 10 seconds. Wait a moment and try again.'**
+  String get egressTorNewnymCooldown;
 
   /// No description provided for @vpnIndividualTemplate.
   ///

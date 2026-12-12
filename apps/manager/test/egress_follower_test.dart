@@ -400,4 +400,28 @@ void main() {
     expect(follower.stale, {'exit': 'egress_follow_missing'});
     expect(plans(), isEmpty);
   });
+
+  test('an active Tor exit is ignored by EgressFollower', () async {
+    exit.state = {
+      'enabled': true,
+      'mode': 'tor',
+      'name': 'Tor',
+      'socksPort': 1080,
+      'observedHash': 'f' * 64,
+    };
+    await exitRunner.refreshEgress();
+    await follower.inboundsChanged('source');
+    expect(connected, isEmpty);
+    expect(links(), isEmpty);
+    expect(plans(), isEmpty);
+    expect(follower.stale, isEmpty);
+
+    // Even if a stale marker or stray origin existed, follow clears it cleanly.
+    follower.stale['exit'] = 'egress_follow_unreachable';
+    exit.state = {...exit.state, 'origin': _origin};
+    expect(await follower.follow('exit', login: (_) async => true), isTrue);
+    expect(links(), isEmpty);
+    expect(plans(), isEmpty);
+    expect(follower.stale, isEmpty);
+  });
 }

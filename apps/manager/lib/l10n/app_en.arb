@@ -1541,7 +1541,7 @@
   "egressSource": "Connection source",
   "egressLink": "VLESS link",
   "egressCatalog": "Choose from servers",
-  "egressTarget": "Exit server",
+  "egressTarget": "Exit destination",
   "egressAddress": "Address reachable from this server",
   "egressPort": "External VLESS port",
   "egressServiceAccess": "Applying creates a separate access credential for this server.",
@@ -1583,6 +1583,44 @@
   "egressChecking": "Checking applied settings",
   "egressDisableFirst": "Disable egress through another server before removing 3x-ui.",
   "egressTtInherited": "Client egress is enabled in the server settings. TrustTunnel uses it automatically.",
+  "egressTorTarget": "Tor network (multi-hop)",
+  "egressTorSubtitle": "Tor network · 3-hop",
+  "egressTorSubtitleMs": "Tor network · 3-hop · {ms} ms",
+  "@egressTorSubtitleMs": {
+    "placeholders": {
+      "ms": {
+        "type": "int"
+      }
+    }
+  },
+  "egressTorWarningTitle": "Non-DNS UDP is blocked · Higher latency",
+  "egressTorWarningBody": "All TCP traffic and DNS (port 53) exit through a 3-hop Tor circuit (~250–600 ms). QUIC (HTTP/3), WebRTC, and other UDP traffic are dropped to prevent IP leaks. .onion sites and bridges are not supported — use on a foreign VPS with direct Tor access.",
+  "egressTorChipActive": "Active · TCP + DNS",
+  "egressTorChipUdpBlocked": "Non-DNS UDP blocked",
+  "egressTorChipRotated": "Rotated {time}",
+  "@egressTorChipRotated": {
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "egressTorNewCircuit": "New circuit",
+  "egressTorCooldown": "Wait {seconds}s…",
+  "@egressTorCooldown": {
+    "placeholders": {
+      "seconds": {
+        "type": "int"
+      }
+    }
+  },
+  "egressTorInstalling": "Installing Tor package",
+  "egressTorBootstrapping": "Bootstrapping Tor network",
+  "egressTorPackageFailed": "Could not install the Tor package. Check APT and free disk space on the server.",
+  "egressTorServiceFailed": "The isolated Tor service failed to start. Check the server logs.",
+  "egressTorBootstrapTimeout": "Tor did not finish bootstrapping in time. This VPS or ISP may block direct Tor connections (bridges are not supported).",
+  "egressTorControlFailed": "Could not communicate with the Tor control port.",
+  "egressTorNewnymCooldown": "Tor limits circuit changes to once every 10 seconds. Wait a moment and try again.",
   "vpnIndividualTemplate": "Individual base config",
   "vpnIndividualTemplateHelp": "Use a separate YAML file for this client.",
   "vpnSharedTemplateHelp": "Use the shared base config from settings.",

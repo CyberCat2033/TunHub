@@ -17,5 +17,10 @@ String egressIssue(AppLocalizations l, String code) => switch (code) {
   'egress_rollback_failed' => l.egressRollbackFailed,
   'egress_follow_unreachable' => l.egressFollowUnreachable,
   'egress_follow_missing' => l.egressFollowMissing,
+  'egress_tor_package_failed' => l.egressTorPackageFailed,
+  'egress_tor_service_failed' => l.egressTorServiceFailed,
+  'egress_tor_bootstrap_timeout' => l.egressTorBootstrapTimeout,
+  'egress_tor_control_failed' => l.egressTorControlFailed,
+  'egress_tor_newnym_cooldown' => l.egressTorNewnymCooldown,
   _ => l.egressFailed,
 };
